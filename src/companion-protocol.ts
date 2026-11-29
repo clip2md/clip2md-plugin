@@ -101,6 +101,7 @@ export interface FavoriteImportItemResult {
 export interface FavoriteImportResponse {
   dailyQuota: number;
   permanentQuota: number;
+  adRewardRemainingToday?: number;
   syncTriggered: boolean;
   stopped?: string;
 }

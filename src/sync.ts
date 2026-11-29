@@ -58,6 +58,9 @@ export interface SyncTask {
     updated_at: string;
     source_title: string | null;
     source_description: string | null;
+    ai_folder?: string | null;
+    ai_entities?: string[];
+    ai_one_liner?: string | null;
     tags?: Array<{ id: number; name: string; source: 'AI' | 'USER'; upstream_type: string }>;
 }
 
@@ -178,7 +181,10 @@ function isSyncTask(value: unknown): value is SyncTask {
                 && typeof tag.name === 'string'
                 && (tag.source === 'AI' || tag.source === 'USER')
                 && typeof tag.upstream_type === 'string')
-        ));
+        ))
+        && (value.ai_folder === undefined || isNullableString(value.ai_folder))
+        && (value.ai_entities === undefined || (Array.isArray(value.ai_entities) && value.ai_entities.every(item => typeof item === 'string')))
+        && (value.ai_one_liner === undefined || isNullableString(value.ai_one_liner));
 }
 
 function parseSyncTask(value: unknown): SyncTask {
@@ -1528,12 +1534,38 @@ export class SyncService {
             : `${note}\n\n# 原文\n\n${source}`;
     }
 
+    private getSafeAiFolder(task: SyncTask): string {
+        const raw = typeof task.ai_folder === 'string' ? task.ai_folder : '';
+        const cleaned = this.normalizePathTemplate(raw.replace(/\\/g, '/'));
+        return cleaned || 'Inbox';
+    }
+
+    private getCleanAiEntities(task: SyncTask): string[] {
+        if (!Array.isArray(task.ai_entities)) return [];
+        return task.ai_entities
+            .map(item => (typeof item === 'string' ? item.trim() : ''))
+            .filter(Boolean);
+    }
+
     private generateFrontmatter(task: SyncTask, title: string): string {
         const template = this.settings.frontmatterTemplate;
         const createdAt = formatBeijingDateTime(task.created_at);
         const tagsValue = task.tags && task.tags.length > 0
             ? `[${task.tags.map(tag => JSON.stringify(tag.name)).join(', ')}]`
             : '[]';
+        const aiEntities = this.getCleanAiEntities(task);
+        const aiEntitiesValue = aiEntities.length > 0
+            ? `[${aiEntities.map(entity => JSON.stringify(entity)).join(', ')}]`
+            : '[]';
+        const aiSummaryText = (task.ai_one_liner || task.summary || '').trim();
+        const appendOptionalAiEntities = (renderedYaml: string): string => {
+            if (!aiEntities.length || template.includes('{{ai_entities}}')) return renderedYaml;
+            const match = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n)?)$/.exec(renderedYaml);
+            if (!match) return renderedYaml;
+            const doc = parseDocument(match[2]);
+            if (doc.errors.length || !isMap(doc.contents) || doc.has('ai_entities')) return renderedYaml;
+            return `${match[1]}${match[2].replace(/\r?\n$/, '')}\nai_entities: ${aiEntitiesValue}${match[3]}`;
+        };
 
         if (template && template.trim()) {
             const replacements = {
@@ -1549,13 +1581,18 @@ export class SyncService {
                 '{{content_type}}': task.content_type || '',
                 '{{task_id}}': String(task.id),
                 '{{tags}}': tagsValue,
+                '{{ai_folder}}': JSON.stringify(this.getSafeAiFolder(task)).slice(1, -1),
+                '{{ai_entities}}': aiEntitiesValue,
+                '{{ai_summary}}': JSON.stringify(aiSummaryText).slice(1, -1),
+                '{{ai_one_liner}}': JSON.stringify((task.ai_one_liner || '').trim()).slice(1, -1),
                 '{{url}}': JSON.stringify(task.url || '').slice(1, -1),
             };
-            return renderLocalPropertyValues(
+            const rendered = renderLocalPropertyValues(
                 template,
                 task.local_values || {},
                 masked => this.replaceTemplateVariables(masked, replacements),
             );
+            return appendOptionalAiEntities(rendered);
         }
 
         // 默认格式
@@ -1570,6 +1607,9 @@ export class SyncService {
             lines.push(`content_type: "${task.content_type}"`);
         }
         lines.push(`tags: ${tagsValue}`);
+        if (aiEntities.length > 0) {
+            lines.push(`ai_entities: ${aiEntitiesValue}`);
+        }
         lines.push(`url: ${JSON.stringify(task.url || '')}`);
         lines.push(`task_id: ${task.id}`);
         lines.push('---');
@@ -1629,6 +1669,10 @@ export class SyncService {
             '{{content_type}}': task.content_type || '',
             '{{task_id}}': String(task.id),
             '{{tags}}': tagsStr,
+            '{{ai_folder}}': this.getSafeAiFolder(task),
+            '{{ai_entities}}': this.getCleanAiEntities(task).join(', '),
+            '{{ai_summary}}': (task.ai_one_liner || task.summary || '').trim(),
+            '{{ai_one_liner}}': (task.ai_one_liner || '').trim(),
         };
         for(const name of Object.keys(LOCAL_VARIABLES)) {
             const value = task.local_values?.[name];
@@ -1732,6 +1776,10 @@ export class SyncService {
             '{{created_date}}': this.formatDateForFilename(task.created_at),
             '{{source}}': this.getSourceLabel(task),
             '{{tags}}': task.tags?.map(tag => tag.name).join(', ') || '',
+            '{{ai_folder}}': this.getSafeAiFolder(task),
+            '{{ai_entities}}': this.getCleanAiEntities(task).map(e => this.sanitizeFilenameSegment(e)).join(', '),
+            '{{ai_summary}}': this.sanitizeFilenameSegment((task.ai_one_liner || task.summary || '').trim()),
+            '{{ai_one_liner}}': this.sanitizeFilenameSegment((task.ai_one_liner || '').trim()),
             '{{task_id}}': String(task.id),
             '{{content_type}}': task.content_type || '',
             '{{url}}': task.url,

@@ -153,5 +153,32 @@ describe('cloud favorites submission', () => {
         mocks.request.mockImplementation(async args => args.url.endsWith('/links/favorites/preflight') ? response(200, { matches: [1, 2, 3].map(() => ({ url: url(1), task_id: null })) }) : previous(args));
         await expect(f.importer.run(f.request)).rejects.toThrow('格式无效'); expect(submissions()).toHaveLength(0);
     });
+    it('surfaces adRewardRemainingToday and miniapp video hint from /auth/me or quota race detail', async () => {
+        const f1 = fixture(2, 0);
+        mocks.request.mockImplementation(async args => args.url.endsWith('/auth/me')
+            ? response(200, { daily_quota: 0, permanent_quota: 0, allowed_task_types: ['LINK'], ad_reward: { enabled: true, remaining_today: 2 } })
+            : preflight(args));
+        const res1 = await f1.importer.run(f1.request);
+        expect(res1.adRewardRemainingToday).toBe(2);
+        expect(f1.results).toEqual([
+            { url: url(1), status: 'quota_skipped', message: '额度不足，未导入（可在微信小程序看视频免费补额）' },
+            { url: url(2), status: 'quota_skipped', message: '额度不足，未导入（可在微信小程序看视频免费补额）' },
+        ]);
+
+        const f2 = fixture(3, 2);
+        let sent = 0;
+        mocks.request.mockImplementation(async args => args.url.endsWith('/auth/me')
+            ? response(200, { daily_quota: 2, permanent_quota: 0, allowed_task_types: ['LINK'] })
+            : args.url.endsWith('/links/favorites/preflight') ? preflight(args)
+            : ++sent === 1 ? response(200, { kind: 'task', task: { id: 101 } })
+            : response(403, { detail: { code: 'quota', message: '可用额度不足。打开小程序观看视频可免费领取当天 +1 次额度。' } }));
+        const res2 = await f2.importer.run(f2.request);
+        expect(res2.adRewardRemainingToday).toBe(1);
+        expect(f2.results).toEqual([
+            { url: url(1), status: 'created', taskId: 101 },
+            { url: url(2), status: 'quota_skipped', message: '额度不足，未导入（可在微信小程序看视频免费补额）' },
+            { url: url(3), status: 'quota_skipped', message: '额度不足，未导入（可在微信小程序看视频免费补额）' },
+        ]);
+    });
 
 });

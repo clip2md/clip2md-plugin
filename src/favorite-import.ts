@@ -43,9 +43,13 @@ export class FavoriteLinkImporter {
             if (accountResponse.status !== 200) throw new Error(accountResponse.status === 401 ? '绑定已失效，请重新绑定' : '额度查询失败，本次未提交');
             const account = body(accountResponse);
             result.dailyQuota = quota(account.daily_quota); result.permanentQuota = quota(account.permanent_quota);
+            const adReward = object(account.ad_reward);
+            if (adReward.enabled === true && typeof adReward.remaining_today === 'number' && Number.isSafeInteger(adReward.remaining_today) && adReward.remaining_today > 0)
+                result.adRewardRemainingToday = adReward.remaining_today;
             if (account.refund_pending === true || Array.isArray(account.allowed_task_types) && !account.allowed_task_types.includes('LINK'))
                 throw new Error('当前账号暂不可创建链接任务，本次未提交');
             let budget = result.dailyQuota + result.permanentQuota;
+            const quotaSkippedMessage = () => result.adRewardRemainingToday ? '额度不足，未导入（可在微信小程序看视频免费补额）' : '额度不足，未导入';
             const existing = new Map<string, number>();
             for (const task of await this.host.localTasks()) {
                 const identity = favoriteIdentity(task.sourceUrl);
@@ -93,7 +97,7 @@ export class FavoriteLinkImporter {
                     if (entry.reconcile) accepted.add(duplicate);
                     await request.onResult({ url: entry.url, status: 'duplicate', taskId: duplicate, ...(entry.reconcile ? { syncPending: true } : {}) }); continue;
                 }
-                if (budget <= 0) { await request.onResult({ url: entry.url, status: 'quota_skipped', message: '额度不足，未导入' }); continue; }
+                if (budget <= 0) { await request.onResult({ url: entry.url, status: 'quota_skipped', message: quotaSkippedMessage() }); continue; }
                 await request.onSubmitting?.(entry.url);
                 if (!await current()) { result.stopped = '导入已暂停；剩余项可继续导入'; break; }
                 let response: RequestUrlResponse;
@@ -129,7 +133,9 @@ export class FavoriteLinkImporter {
                     await request.onResult({ url: entry.url, status: 'duplicate', taskId: prior, ...(entry.reconcile ? { syncPending: true } : {}) });
                 } else if (['quota', 'permanent_quota'].includes(code)) {
                     budget = 0;
-                    await request.onResult({ url: entry.url, status: 'quota_skipped', message: '额度不足，未导入' });
+                    if (code === 'quota' && typeof detail.message === 'string' && detail.message.includes('观看视频') && !result.adRewardRemainingToday)
+                        result.adRewardRemainingToday = 1;
+                    await request.onResult({ url: entry.url, status: 'quota_skipped', message: quotaSkippedMessage() });
                 } else if ([400, 422].includes(response.status)) {
                     await request.onResult({ url: entry.url, status: 'invalid', message: '链接无法识别，未导入' });
                 } else {
