@@ -189,6 +189,44 @@ describe('unified note content settings', () => {
         expect(plugin.saveSettings).toHaveBeenCalledTimes(2);
     });
 
+    it('renders per-Vault local filter controls and live preview for {{highlights}} and {{source_content_highlighted}}', async () => {
+        const { tab, plugin, container } = settingsPage();
+        tab['renderAdvancedContent'](container);
+        const includeInput = container.querySelector<HTMLInputElement>('[data-control="local-filter-include-tags"]')!;
+        const excludeInput = container.querySelector<HTMLInputElement>('[data-control="local-filter-exclude-tags"]')!;
+        const toggles = Array.from(container.querySelectorAll('.setting-item'))
+            .find(el => el.querySelector('.setting-item-name')?.textContent === '仅同步星标任务')!
+            .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+        expect(toggles.checked).toBe(false);
+        expect(includeInput.value).toBe('');
+        expect(excludeInput.value).toBe('');
+
+        toggles.checked = true;
+        toggles.dispatchEvent(new Event('change'));
+        includeInput.value = ' AI, Tech/Agent ';
+        includeInput.dispatchEvent(new Event('input'));
+        excludeInput.value = ' Temp/Draft ';
+        excludeInput.dispatchEvent(new Event('input'));
+        await Promise.resolve();
+
+        expect(plugin.settings.localFilterOnlyStarred).toBe(true);
+        expect(plugin.settings.localFilterIncludeTags).toBe('AI, Tech/Agent');
+        expect(plugin.settings.localFilterExcludeTags).toBe('Temp/Draft');
+
+        const p = setup('');
+        const editor = p.body.closest('.clip2md-content-editor')!;
+        click(editor, '划线与批注 {{highlights}}');
+        p.body.value += '\n\n';
+        p.body.setSelectionRange(p.body.value.length, p.body.value.length);
+        click(editor, '带高亮原文 {{source_content_highlighted}}');
+        p.flushPreviews();
+        const previewText = p.container.querySelector('.clip2md-content-preview')!.textContent!;
+        expect(p.body.value).toBe('{{highlights}}\n\n{{source_content_highlighted}}');
+        expect(previewText).toContain('> 这是原文内容示例。\n> — 💭 批注：重要观点示例');
+        expect(previewText).toContain('==这是原文内容示例。==');
+        p.view.dispose();
+    });
+
     it('explains every local variable beside its insertion button and in its tooltip', () => {
         const descriptor = Object.getOwnPropertyDescriptor(Platform, 'isDesktopApp');
         Object.defineProperty(Platform, 'isDesktopApp', { configurable: true, value: true });

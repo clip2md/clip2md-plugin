@@ -1,6 +1,7 @@
 import { requestUrl } from 'obsidian';
 import { CLIP2MD_API_BASE_URL } from './config';
 import type { BijiSyncSettings } from './settings';
+import { getLocalSyncFilterSkipReason } from './local-sync-filter';
 import type { SyncResult, SyncTask } from './sync';
 import type { ImageMode, SyncContentMode } from './settings';
 import type { SavedSyncProof } from './saved-sync-proof';
@@ -60,13 +61,21 @@ export function parsePendingSyncAcks(value: unknown): PendingSyncAck[] {
     return [...byTask.values()];
 }
 
+type SyncAckSettings = Pick<
+    BijiSyncSettings,
+    'imageMode' | 'syncContentMode' | 'template' | 'localFilterOnlyStarred' | 'localFilterIncludeTags' | 'localFilterExcludeTags'
+>;
+
 /** Only explain withheld receipts when the server offered this device a deletion token. */
 export function getSyncAckBlockedReason(
     task: SyncTask,
     result: SyncResult,
-    settings: Pick<BijiSyncSettings, 'imageMode' | 'syncContentMode' | 'template'>,
+    settings: SyncAckSettings,
 ): string | null {
     if (!task.ack_token || task.status !== 'SUCCESS') return null;
+    if (result.filteredOutLocally || getLocalSyncFilterSkipReason(task, settings)) {
+        return '已按当前知识库过滤规则跳过';
+    }
     if (result.skipped || !result.filepath) return 'Vault 文件未写入';
     if (task.ack_scope) {
         if (task.ack_scope.content_mode !== settings.syncContentMode) return '同步模式已变化，请重新同步';
@@ -82,7 +91,10 @@ export function getSyncAckBlockedReason(
         return null;
     }
     if (settings.syncContentMode !== 'full') return '同步内容未选择“完整内容”';
-    if (!settings.template.includes('{{content}}')) return '模板未包含完整正文 {{content}}';
+    const hasFullBodyTemplate = settings.template.includes('{{content}}')
+        || (settings.template.includes('{{note_content}}')
+            && (settings.template.includes('{{source_content}}') || settings.template.includes('{{source_content_highlighted}}')));
+    if (!hasFullBodyTemplate) return '模板未包含完整正文 {{content}}';
     if (settings.imageMode !== 'local' && (task.asset_count > 0 || result.unlocalizedImages)) {
         return '图片未设置为本地保存';
     }
@@ -99,7 +111,7 @@ export function getSyncAckBlockedReason(
 export function buildSyncAck(
     task: SyncTask,
     result: SyncResult,
-    settings: Pick<BijiSyncSettings, 'imageMode' | 'syncContentMode' | 'template'>,
+    settings: SyncAckSettings,
     subsetConfirmed = false,
 ): PendingSyncAck | null {
     if (!task.ack_token || task.status !== 'SUCCESS' || getSyncAckBlockedReason(task, result, settings)) return null;

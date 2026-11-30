@@ -127,6 +127,11 @@ describe('Obsidian sync receipts', () => {
         expect(getSyncAckBlockedReason(task, { ...complete, skipped: true }, fullSettings)).toBe('Vault 文件未写入');
         expect(getSyncAckBlockedReason(task, complete, { ...fullSettings, syncContentMode: 'note' })).toBe('同步内容未选择“完整内容”');
         expect(getSyncAckBlockedReason(task, complete, { ...fullSettings, template: '{{note_content}}' })).toBe('模板未包含完整正文 {{content}}');
+        expect(getSyncAckBlockedReason(task, complete, { ...fullSettings, template: '{{source_content_highlighted}}' })).toBe('模板未包含完整正文 {{content}}');
+        expect(getSyncAckBlockedReason(task, complete, { ...fullSettings, template: '{{note_content}}\n\n{{source_content_highlighted}}' })).toBeNull();
+        expect(getSyncAckBlockedReason({ ...task, is_starred: false }, complete, { ...fullSettings, localFilterOnlyStarred: true })).toBe('已按当前知识库过滤规则跳过');
+        expect(buildSyncAck({ ...task, is_starred: false }, complete, { ...fullSettings, localFilterOnlyStarred: true })).toBeNull();
+        expect(buildSyncAck(task, { ...complete, skipped: true, filteredOutLocally: true }, fullSettings)).toBeNull();
         expect(getSyncAckBlockedReason(task, complete, { ...fullSettings, imageMode: 'disabled' })).toBe('图片未设置为本地保存');
         expect(getSyncAckBlockedReason(task, { ...complete, failedAssets: true }, fullSettings)).toBe('部分图片保存失败');
         expect(getSyncAckBlockedReason(task, { ...complete, pendingAssets: true }, fullSettings)).toBe('图片仍在处理中');

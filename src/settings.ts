@@ -44,6 +44,9 @@ export interface BijiSyncSettings {
     syncInterval: number;
     syncOnStart: boolean;
     preventReimportAfterLocalRemoval: boolean;
+    localFilterOnlyStarred?: boolean;
+    localFilterIncludeTags?: string;
+    localFilterExcludeTags?: string;
     targetFolder: string;
     commentFolder?: string;
     sourcePropertiesTemplateInitialized?: boolean;
@@ -843,6 +846,44 @@ export class BijiSyncSettingTab extends PluginSettingTab {
                         await this.plugin.setPreventReimportAfterLocalRemoval(value);
                     });
                 }));
+
+        new Setting(sync)
+            .setName('仅同步星标任务')
+            .setDesc('仅将星标任务同步到当前知识库；未同步任务保留在云端，不发送删除回执。')
+            .addToggle(toggle => toggle
+                .setValue(Boolean(this.plugin.settings.localFilterOnlyStarred))
+                .onChange((value) => {
+                    this.runAsync(async () => {
+                        this.plugin.settings.localFilterOnlyStarred = value;
+                        await this.plugin.saveSettings();
+                    });
+                }));
+
+        new Setting(sync)
+            .setName('包含标签过滤')
+            .setDesc('逗号分隔标签前缀，留空不限制；支持多级路径匹配（如 AI 匹配 AI 与 AI/Agent），仅对当前知识库生效。')
+            .addText(text => {
+                text.setPlaceholder('例如：AI, Tech/Agent')
+                    .setValue(this.plugin.settings.localFilterIncludeTags || '')
+                    .onChange(value => this.runAsync(async () => {
+                        this.plugin.settings.localFilterIncludeTags = value.trim();
+                        await this.plugin.saveSettings();
+                    }));
+                text.inputEl.dataset.control = 'local-filter-include-tags';
+            });
+
+        new Setting(sync)
+            .setName('排除标签过滤')
+            .setDesc('逗号分隔标签前缀，命中任一前缀的任务不会写入当前知识库，也不会发送删除回执。')
+            .addText(text => {
+                text.setPlaceholder('例如：归档, Temp/Draft')
+                    .setValue(this.plugin.settings.localFilterExcludeTags || '')
+                    .onChange(value => this.runAsync(async () => {
+                        this.plugin.settings.localFilterExcludeTags = value.trim();
+                        await this.plugin.saveSettings();
+                    }));
+                text.inputEl.dataset.control = 'local-filter-exclude-tags';
+            });
 
         const organization = this.createSettingsSection(containerEl, '命名与目录');
         new Setting(organization)

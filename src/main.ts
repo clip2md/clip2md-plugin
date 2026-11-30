@@ -38,6 +38,7 @@ import {
   SyncTrigger,
 } from "./settings";
 import {
+  getLocalSyncFilterSkipReason,
   isInvalidApiKeyError,
   PendingTaskFetchResult,
   SyncResult,
@@ -193,6 +194,7 @@ interface SyncCounters {
   pending: number;
   ignored: number;
   skipped: number;
+  filtered: number;
   failed: number;
   ackBlockedCount: number;
   ackBlockedReasons: Set<string>;
@@ -2190,6 +2192,7 @@ export default class BijiSyncPlugin extends Plugin {
       pending: 0,
       ignored: 0,
       skipped: 0,
+      filtered: 0,
       failed: 0,
       ackBlockedCount: 0,
       ackBlockedReasons: new Set(),
@@ -2290,11 +2293,12 @@ export default class BijiSyncPlugin extends Plugin {
       }
 
       counters.pending += this.syncAckQueue.snapshot().length;
+      const unrecoveredSkipped = Math.max(0, counters.skipped - (counters.filtered || 0));
       const outcome =
         counters.failed > 0
           ? "failed"
           : counters.pending > 0 ||
-              counters.skipped > 0 ||
+              unrecoveredSkipped > 0 ||
               counters.ackBlockedCount > 0
             ? "partial"
             : "success";
@@ -2420,10 +2424,12 @@ export default class BijiSyncPlugin extends Plugin {
       "frontmatterTemplate",
       "dailyMergeFrontmatterTemplate",
       "customTitleTemplate",
+      "localFilterIncludeTags",
+      "localFilterExcludeTags",
     ]) {
       if (data[key] !== undefined && typeof data[key] !== "string") return true;
     }
-    for (const key of ["syncOnStart", "preventReimportAfterLocalRemoval"]) {
+    for (const key of ["syncOnStart", "preventReimportAfterLocalRemoval", "localFilterOnlyStarred"]) {
       if (data[key] !== undefined && typeof data[key] !== "boolean")
         return true;
     }
@@ -2563,6 +2569,16 @@ export default class BijiSyncPlugin extends Plugin {
       counters.processed += 1;
       this.processedCount = counters.processed;
 
+      if (getLocalSyncFilterSkipReason(task, this.settings)) {
+        this.syncService.removePending?.(task.id);
+        await this.syncAckQueue.remove(task.id);
+        await this.persistSyncState();
+        counters.skipped += 1;
+        counters.filtered = (counters.filtered || 0) + 1;
+        this.updateSyncProgress(counters, "syncing");
+        continue;
+      }
+
       const existingContext = this.subscriptionNotes?.find(
         (n) => n.metadata.task_id === task.id,
       )?.metadata;
@@ -2660,6 +2676,15 @@ export default class BijiSyncPlugin extends Plugin {
           new Setting(modal.contentEl).addButton(b=>b.setButtonText("保留并暂缓").onClick(()=>modal.close())).addButton(b=>b.setButtonText("确认迁移，下次同步应用").onClick(()=>{this.syncService.authorizeDesktopMigration(task.id,migration.before);modal.close();}));
           modal.open();
         }
+      }
+      if (result.filteredOutLocally) {
+        this.syncService.removePending?.(task.id);
+        await this.syncAckQueue.remove(task.id);
+        await this.persistSyncState();
+        counters.skipped += 1;
+        counters.filtered = (counters.filtered || 0) + 1;
+        this.updateSyncProgress(counters, "syncing");
+        continue;
       }
       if (result.ignoredLocally) {
         this.syncService.markIgnored(task.id);
@@ -3130,6 +3155,15 @@ export default class BijiSyncPlugin extends Plugin {
       sourcePropertiesTemplateInitialized: settings.sourcePropertiesTemplateInitialized === true,
       preventReimportAfterLocalRemoval:
         settings.preventReimportAfterLocalRemoval === true,
+      localFilterOnlyStarred: settings.localFilterOnlyStarred === true,
+      localFilterIncludeTags:
+        typeof settings.localFilterIncludeTags === "string"
+          ? settings.localFilterIncludeTags
+          : "",
+      localFilterExcludeTags:
+        typeof settings.localFilterExcludeTags === "string"
+          ? settings.localFilterExcludeTags
+          : "",
       targetFolder:
         typeof settings.targetFolder === "string" ? settings.targetFolder : "",
       commentFolder:

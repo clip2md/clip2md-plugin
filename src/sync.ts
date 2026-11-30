@@ -14,8 +14,26 @@ import { BijiSyncSettings, DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, SyncContent
 import { CLIP2MD_API_BASE_URL, CLIP2MD_MEDIA_CDN_BASE_URL } from './config';
 import { resolveImagePath, projectProofContent, savedTaskContent, sha256, type SavedSyncProof } from './saved-sync-proof';
 import { formatBeijingDateTime } from './date-format';
+import {
+    getLocalSyncFilterSkipReason,
+    localFilterSignature,
+    matchesLocalSyncFilters,
+    normalizeTagName,
+    normalizeTaskTagNames,
+    parseTagFilterPrefixes,
+    tagMatchesPrefix,
+} from './local-sync-filter';
 import { hasTaskId } from './task-id';
 import type { LocalLogger } from './local-diagnostics';
+
+export {
+    getLocalSyncFilterSkipReason,
+    matchesLocalSyncFilters,
+    normalizeTagName,
+    normalizeTaskTagNames,
+    parseTagFilterPrefixes,
+    tagMatchesPrefix,
+};
 
 export interface SyncAckScope {
     version: 2;
@@ -24,8 +42,20 @@ export interface SyncAckScope {
     required_assets: Array<{ id: number; url: string; original_url?: string | null; status: string }>;
 }
 
+export interface SyncHighlight {
+    id: number;
+    section?: string | null;
+    quote_text: string;
+    note_text?: string | null;
+    color?: string | null;
+    created_at?: string | null;
+}
+
 export interface SyncTask {
     upgrade_required?: boolean;
+    is_starred?: boolean | null;
+    snippet_mode?: string | null;
+    highlights?: SyncHighlight[] | null;
     ai_title?: string | null;
     desktop_input?: {id: string; sha256: string; source_version: number; update_policy: "ai-only"} | null;
     local_values?: Record<string,string|number|string[]>;
@@ -75,6 +105,7 @@ export interface SyncResult {
     skipped: boolean;
     reason?: string;
     ignoredLocally?: boolean;
+    filteredOutLocally?: boolean;
     pendingAssets?: boolean;
     failedAssets?: boolean;
     localizedAssetCount?: number;
@@ -145,6 +176,146 @@ function isNullableString(value: unknown): value is string | null {
     return value === null || typeof value === 'string';
 }
 
+function isSyncHighlight(value: unknown): value is SyncHighlight {
+    return isRecord(value)
+        && typeof value.id === 'number'
+        && (value.section === undefined || isNullableString(value.section))
+        && typeof value.quote_text === 'string'
+        && (value.note_text === undefined || isNullableString(value.note_text))
+        && (value.color === undefined || isNullableString(value.color))
+        && (value.created_at === undefined || isNullableString(value.created_at));
+}
+
+export function renderHighlightsMarkdown(highlights?: SyncHighlight[] | null): string {
+    if (!Array.isArray(highlights) || highlights.length === 0) return '';
+    const blocks: string[] = [];
+    for (const item of highlights) {
+        if (!item || typeof item.quote_text !== 'string') continue;
+        const quote = item.quote_text.replace(/\r\n/g, '\n').trim();
+        if (!quote) continue;
+        const lines = quote.split('\n').map(line => (line ? `> ${line}` : '>'));
+        const note = typeof item.note_text === 'string' ? item.note_text.replace(/\r\n/g, '\n').trim() : '';
+        if (note) {
+            const noteLines = note.split('\n');
+            lines.push(`> — 💭 批注：${noteLines[0]}`);
+            for (let index = 1; index < noteLines.length; index++) {
+                lines.push(noteLines[index] ? `> ${noteLines[index]}` : '>');
+            }
+        }
+        blocks.push(lines.join('\n'));
+    }
+    return blocks.join('\n\n');
+}
+
+function escapeRegExpLiteral(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function wrapMatchedHighlightLines(matched: string): string {
+    if (!matched.includes('\n')) {
+        return `==${matched}==`;
+    }
+    return matched.split('\n').map(line => {
+        const lineMatch = /^([ \t]*(?:>[ \t]*)*(?:[-*+][ \t]+|\d+\.[ \t]+|#{1,6}[ \t]+)?)([\s\S]*?)([ \t]*)$/.exec(line);
+        if (!lineMatch || !lineMatch[2]) return line;
+        return `${lineMatch[1]}==${lineMatch[2]}==${lineMatch[3]}`;
+    }).join('\n');
+}
+
+function collectHighlightProtectedRanges(markdown: string): Array<[number, number]> {
+    let masked = markdown;
+    const ranges: Array<[number, number]> = [];
+    const maskRange = (start: number, end: number) => {
+        if (end <= start) return;
+        ranges.push([start, end]);
+        const blanked = masked.slice(start, end).replace(/[^\n]/g, ' ');
+        masked = masked.slice(0, start) + blanked + masked.slice(end);
+    };
+    const maskAll = (pattern: RegExp) => {
+        const found = [...masked.matchAll(pattern)];
+        for (const match of found) {
+            if (match.index !== undefined) {
+                maskRange(match.index, match.index + match[0].length);
+            }
+        }
+    };
+
+    // 1. Fenced code blocks (``` or ~~~) and inline code spans
+    maskAll(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|$)/gm);
+    maskAll(/(`+)[^\n]*?\1/g);
+    // 2. HTML comments and embeds/images
+    maskAll(/<!--[\s\S]*?-->/g);
+    maskAll(markdownImagePattern());
+    maskAll(/!\[\[[^\]]*\]\]/g);
+    // 3. Reference-style link/image definitions
+    maskAll(/^ {0,3}\[[^\]]+\]:[ \t]*\S+[^\n]*/gm);
+    // 4. Inline Markdown links: protect `[` and `](destination)` while leaving link label text highlightable
+    const inlineLinks = [...masked.matchAll(/\[([^\]]*)\](\((?:<[^>\n]+>|(?:[^\s()]|\([^()\n]*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\))/g)];
+    for (const match of inlineLinks) {
+        if (match.index === undefined) continue;
+        const openBracket = match.index;
+        const closeBracket = openBracket + 1 + match[1].length;
+        maskRange(openBracket, openBracket + 1);
+        maskRange(closeBracket, openBracket + match[0].length);
+    }
+    // 5. HTML tags / autolinks, bare URLs, and existing ==highlights==
+    maskAll(/<[^>\n]+>/g);
+    maskAll(/\b(?:[a-z][a-z\d+.-]{1,31}:\/\/|mailto:)[^\s<>"')\]]+/gi);
+    const protocolRelativeUrls = [...masked.matchAll(/(^|[\s([{"'])(\/\/[^\s<>"')\]]+)/gm)];
+    for (const match of protocolRelativeUrls) {
+        if (match.index === undefined) continue;
+        const urlStart = match.index + match[1].length;
+        maskRange(urlStart, match.index + match[0].length);
+    }
+    maskAll(/==[^\n=]+==/g);
+
+    const merged: Array<[number, number]> = [];
+    for (const range of ranges.sort((a, b) => a[0] - b[0])) {
+        const previous = merged[merged.length - 1];
+        if (previous && range[0] <= previous[1]) {
+            previous[1] = Math.max(previous[1], range[1]);
+        } else {
+            merged.push([range[0], range[1]]);
+        }
+    }
+    return merged;
+}
+
+export function renderSourceContentHighlighted(
+    sourceContent: string | null | undefined,
+    highlights?: SyncHighlight[] | null,
+): string {
+    const source = sourceContent || '';
+    if (!source || !Array.isArray(highlights) || highlights.length === 0) {
+        return source;
+    }
+    const uniqueQuotes = [...new Set(
+        highlights
+            .map(item => (item && typeof item.quote_text === 'string' ? item.quote_text.replace(/\r\n/g, '\n').trim() : ''))
+            .filter(quote => quote.length > 0 && !quote.includes('==')),
+    )].sort((a, b) => b.length - a.length);
+
+    if (uniqueQuotes.length === 0) {
+        return source;
+    }
+
+    const quotePattern = new RegExp(`(?:${uniqueQuotes.map(escapeRegExpLiteral).join('|')})`, 'g');
+    const protectedRanges = collectHighlightProtectedRanges(source);
+    let cursor = 0;
+    let output = '';
+    for (const [start, end] of protectedRanges) {
+        if (start > cursor) {
+            output += source.slice(cursor, start).replace(quotePattern, matched => wrapMatchedHighlightLines(matched));
+        }
+        output += source.slice(start, end);
+        cursor = end;
+    }
+    if (cursor < source.length) {
+        output += source.slice(cursor).replace(quotePattern, matched => wrapMatchedHighlightLines(matched));
+    }
+    return output;
+}
+
 function isSyncTask(value: unknown): value is SyncTask {
     if (!isRecord(value)) return false;
 
@@ -184,7 +355,10 @@ function isSyncTask(value: unknown): value is SyncTask {
         ))
         && (value.ai_folder === undefined || isNullableString(value.ai_folder))
         && (value.ai_entities === undefined || (Array.isArray(value.ai_entities) && value.ai_entities.every(item => typeof item === 'string')))
-        && (value.ai_one_liner === undefined || isNullableString(value.ai_one_liner));
+        && (value.ai_one_liner === undefined || isNullableString(value.ai_one_liner))
+        && (value.is_starred == null || typeof value.is_starred === 'boolean')
+        && (value.snippet_mode === undefined || isNullableString(value.snippet_mode))
+        && (value.highlights == null || (Array.isArray(value.highlights) && value.highlights.every(isSyncHighlight)));
 }
 
 function parseSyncTask(value: unknown): SyncTask {
@@ -306,6 +480,7 @@ export class SyncService {
     logger?: LocalLogger;
     operation?: string;
     private settings: BijiSyncSettings;
+    private filterSignature: string;
     private fileManager: FileManager | null;
     private cursor: string | null = null;
     private taskFileMap: TaskFileMapping = {};
@@ -344,11 +519,17 @@ export class SyncService {
 
     constructor(settings: BijiSyncSettings, fileManager?: FileManager) {
         this.settings = settings;
+        this.filterSignature = localFilterSignature(settings);
         this.fileManager = fileManager || null;
     }
 
     updateSettings(settings: BijiSyncSettings) {
         if(this.settings.apiKey!==settings.apiKey)this.desktopCatchupDone=false;
+        const nextFilterSignature = localFilterSignature(settings);
+        if (this.filterSignature !== nextFilterSignature) {
+            this.filterSignature = nextFilterSignature;
+            this.cursor = null;
+        }
         this.settings = settings;
     }
 
@@ -502,11 +683,23 @@ export class SyncService {
             id: 9527,
             url: 'https://clip2.md/example',
             status: 'SUCCESS',
+            is_starred: true,
+            snippet_mode: null,
             title: 'Clip2MD 使用示例',
             display_title: '网站展示标题',
             summary: '示例摘要',
             note_markdown_content: '## 智能笔记\n\n这是智能笔记示例。',
             source_markdown_content: '# 原文标题\n\n这是原文内容示例。',
+            highlights: [
+                {
+                    id: 1,
+                    section: 'source',
+                    quote_text: '这是原文内容示例。',
+                    note_text: '重要观点示例',
+                    color: 'yellow',
+                    created_at: '2026-08-08T09:35:00Z',
+                },
+            ],
             note_content_version: 1,
             source_content_version: 1,
             source_date: '2026-08-08T08:00:00Z',
@@ -544,7 +737,8 @@ export class SyncService {
             let block = this.buildMergeBlock(task.id, this.getNoteTitle(task), body, task);
             if (target === 'daily') {
                 const second = { ...task, id: task.id + 1, title: '第二篇示例', display_title: '第二篇网站标题', url: 'https://clip2.md/example-2',
-                    note_markdown_content: '这是第二篇智能笔记。', source_markdown_content: '这是第二篇原文。' };
+                    note_markdown_content: '这是第二篇智能笔记。', source_markdown_content: '这是第二篇原文。',
+                    highlights: [{ id: 2, section: 'source', quote_text: '这是第二篇原文。', note_text: null, color: 'yellow', created_at: '2026-08-08T09:40:00Z' }] };
                 block += `\n\n${this.buildMergeBlock(second.id, this.getNoteTitle(second), this.renderBodyTemplate(template, second), second)}`;
             }
             const heading = `# ${this.getSourceLabel(task)} · ${this.formatDateForFilename(task.created_at)}`;
@@ -620,6 +814,15 @@ export class SyncService {
     }
 
     private async writeTaskToVault(vault: Vault, task: SyncTask, folderTemplate: string, template: string): Promise<SyncResult> {
+        const filterSkipReason = getLocalSyncFilterSkipReason(task, this.settings);
+        if (filterSkipReason) {
+            return {
+                filepath: null,
+                skipped: true,
+                filteredOutLocally: true,
+                reason: filterSkipReason,
+            };
+        }
         if (task.comment_source) {
             if (!isCommentSource(task.comment_source)) throw new Error('评论来源格式无效');
             const prefix = task.comment_source.header_markdown;
@@ -960,10 +1163,22 @@ export class SyncService {
         const commentMetadata = task.comment_source ? savedCommentProperties(savedFile) : '';
         const commentMetadataValid = !task.comment_source || commentMetadata === JSON.stringify(Object.values(commentProperties(task.comment_source)));
         const commentSourceHash = task.comment_source && commentMetadataValid ? await sha256(commentMetadata) : undefined;
-        const selectedBodies = [selectedTask.note_markdown_content, selectedTask.source_markdown_content].filter(value => Boolean(value?.trim()));
-        const localizedBodies = [localized.task.note_markdown_content, localized.task.source_markdown_content].filter(value => Boolean(value?.trim()));
-        const selectedContentWritten = commentMetadataValid && selectedBodies.length > 0 && localizedBodies.length === selectedBodies.length
-            && localizedBodies.every(value => content.includes(value!));
+        const hasSelectedNote = Boolean(selectedTask.note_markdown_content?.trim());
+        const hasSelectedSource = Boolean(selectedTask.source_markdown_content?.trim());
+        const localizedNote = localized.task.note_markdown_content;
+        const localizedSource = localized.task.source_markdown_content;
+        const highlightedLocalizedSource = localizedSource
+            ? renderSourceContentHighlighted(localizedSource, task.highlights)
+            : '';
+        const noteWritten = !hasSelectedNote || (Boolean(localizedNote?.trim()) && content.includes(localizedNote!));
+        const sourceWritten = !hasSelectedSource || (
+            Boolean(localizedSource?.trim())
+            && (content.includes(localizedSource!) || (Boolean(highlightedLocalizedSource.trim()) && content.includes(highlightedLocalizedSource)))
+        );
+        const selectedContentWritten = commentMetadataValid
+            && (hasSelectedNote || hasSelectedSource)
+            && noteWritten
+            && sourceWritten;
         if (task.ack_scope?.image_mode === 'disabled' && this.settings.imageMode === 'disabled') {
             return {
                 ...result, selectedContentWritten, verifiedAssetIds: [], imageErrors: [],
@@ -1191,7 +1406,7 @@ export class SyncService {
 
     private renderDailyFrontmatter(content: string, task: SyncTask): string {
         const tasks = this.collectDailyTasks(content);
-        const tags = [...new Set(tasks.flatMap(item => item.tags || []))];
+        const tags = [...new Set(tasks.flatMap(item => (item.tags || []).map(normalizeTagName).filter(Boolean)))];
         const fileHeading = content.match(/^# (.+) · (\d{4}-\d{2}-\d{2})$/m);
         const date = fileHeading?.[2] || this.formatDateForFilename(task.created_at);
         const source = fileHeading?.[1] || this.getSourceLabel(task);
@@ -1256,7 +1471,7 @@ export class SyncService {
         const metadata = encodeURIComponent(JSON.stringify({
             title,
             url: task.url || undefined,
-            tags: task.tags?.map(tag => tag.name) || [],
+            tags: normalizeTaskTagNames(task.tags),
         }));
         return [
             `<!-- clip2md-task-start:${taskId} -->`,
@@ -1550,8 +1765,9 @@ export class SyncService {
     private generateFrontmatter(task: SyncTask, title: string): string {
         const template = this.settings.frontmatterTemplate;
         const createdAt = formatBeijingDateTime(task.created_at);
-        const tagsValue = task.tags && task.tags.length > 0
-            ? `[${task.tags.map(tag => JSON.stringify(tag.name)).join(', ')}]`
+        const normalizedTags = normalizeTaskTagNames(task.tags);
+        const tagsValue = normalizedTags.length > 0
+            ? `[${normalizedTags.map(tag => JSON.stringify(tag)).join(', ')}]`
             : '[]';
         const aiEntities = this.getCleanAiEntities(task);
         const aiEntitiesValue = aiEntities.length > 0
@@ -1647,8 +1863,10 @@ export class SyncService {
         const title = task.title || this.extractTitle(task.note_markdown_content || task.source_markdown_content || '');
         const noteContent = task.note_markdown_content || '';
         const sourceContent = task.source_markdown_content || '';
+        const sourceContentHighlighted = renderSourceContentHighlighted(sourceContent, task.highlights);
+        const highlightsMarkdown = renderHighlightsMarkdown(task.highlights);
         const content = this.getContentByMode(task);
-        const tagsStr = task.tags && task.tags.length > 0 ? task.tags.map(t => t.name).join(', ') : '';
+        const tagsStr = normalizeTaskTagNames(task.tags).join(', ');
         const createdAt = formatBeijingDateTime(task.created_at);
 
         const replacements: Record<string,string> = {
@@ -1660,6 +1878,8 @@ export class SyncService {
             '{{content}}': content,
             '{{note_content}}': noteContent,
             '{{source_content}}': sourceContent,
+            '{{source_content_highlighted}}': sourceContentHighlighted,
+            '{{highlights}}': highlightsMarkdown,
             '{{url}}': task.url,
             '{{date}}': task.source_date || '',
             '{{created_at}}': createdAt,
@@ -1693,6 +1913,7 @@ export class SyncService {
                 }
                 if(token==='{{note_content}}')return slot('ai',task.id,occurrence,noteContent);
                 if(token==='{{source_content}}')return slot('source',task.id,occurrence,sourceContent);
+                if(token==='{{source_content_highlighted}}')return slot('source',task.id,occurrence,sourceContentHighlighted);
                 if(token==='{{title}}' || token==='{{note_title}}' && this.getNoteTitle(task)===task.ai_title)return slot('title',task.id,occurrence,task.ai_title||'');
                 return replacements[token] ?? token;
             });
@@ -1775,7 +1996,7 @@ export class SyncService {
             '{{created_at}}': createdAt,
             '{{created_date}}': this.formatDateForFilename(task.created_at),
             '{{source}}': this.getSourceLabel(task),
-            '{{tags}}': task.tags?.map(tag => tag.name).join(', ') || '',
+            '{{tags}}': normalizeTaskTagNames(task.tags).join(', '),
             '{{ai_folder}}': this.getSafeAiFolder(task),
             '{{ai_entities}}': this.getCleanAiEntities(task).map(e => this.sanitizeFilenameSegment(e)).join(', '),
             '{{ai_summary}}': this.sanitizeFilenameSegment((task.ai_one_liner || task.summary || '').trim()),

@@ -7,11 +7,17 @@ describe('sanitizeConfigForBackup', () => {
             apiKey: 'secret-api-key',
             targetFolder: 'Clip2MD',
             commentFolder: 'Clip2MD/评论',
+            localFilterOnlyStarred: true,
+            localFilterIncludeTags: 'AI, Tech/Agent',
+            localFilterExcludeTags: 'Temp/Draft',
             syncContentOrder: 'source-first', syncInterval: 60, titleMode: 'custom', customTitleTemplate: '{{source_title}}',
             dailyMergeFrontmatterTemplate: '---\ntask_count: {{task_count}}\n---',
         })).toEqual({
             targetFolder: 'Clip2MD',
             commentFolder: 'Clip2MD/评论',
+            localFilterOnlyStarred: true,
+            localFilterIncludeTags: 'AI, Tech/Agent',
+            localFilterExcludeTags: 'Temp/Draft',
             syncContentOrder: 'source-first', syncInterval: 60, titleMode: 'custom', customTitleTemplate: '{{source_title}}',
             dailyMergeFrontmatterTemplate: '---\ntask_count: {{task_count}}\n---',
         });

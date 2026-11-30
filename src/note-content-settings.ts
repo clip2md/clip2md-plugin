@@ -13,12 +13,13 @@ export interface NoteContentViewState {
 }
 const VARIABLES: Record<string, string> = {
     content: '所选同步内容', note_content: '智能笔记', source_content: '原文',
+    source_content_highlighted: '带高亮原文', highlights: '划线与批注',
     note_title: '笔记标题', title: 'AI标题', source_title: '原始标题', source_title_or_title: '原标题（缺失时用AI标题）',
     display_title: '账号展示标题', source: '来源', source_date: '原文日期', date: '日期',
     created_at: '创建时间', created_date: '创建日期', duration: '时长', content_type: '内容类型',
     url: '原文链接', task_id: '任务 ID', tags: '标签', task_count: '任务数量', task_ids: '任务 ID 数组', tasks: '任务清单',
 };
-const BODY_KEYS = ['note_title', 'content', 'note_content', 'source_content', 'title', 'source_title', 'source_title_or_title', 'display_title', 'source', 'date', 'created_at', 'created_date', 'duration', 'content_type', 'url', 'task_id', 'tags'];
+const BODY_KEYS = ['note_title', 'content', 'note_content', 'source_content', 'source_content_highlighted', 'highlights', 'title', 'source_title', 'source_title_or_title', 'display_title', 'source', 'date', 'created_at', 'created_date', 'duration', 'content_type', 'url', 'task_id', 'tags'];
 const PROPERTY_KEYS = ['note_title', 'title', 'source_title', 'source_title_or_title', 'display_title', 'source_date', 'created_at', 'source', 'duration', 'content_type', 'url', 'task_id', 'tags'];
 
 /** A single owner for editor state, validation, and the final-note preview. */
@@ -169,6 +170,8 @@ export class NoteContentSettings {
             button.className = 'clip2md-chip-button';
             if (name in LOCAL_VARIABLES) this.el(parent, 'small', LOCAL_VARIABLE_DESCRIPTIONS[name], 'setting-item-description');
             button.title = name === 'content' ? '根据上方选择插入完整内容、智能笔记或原文'
+                : name === 'highlights' ? '插入划线摘录与批注引用块'
+                : name === 'source_content_highlighted' ? '插入将划线内容包裹为 ==高亮== 的原文'
                 : name === 'tasks' ? '含任务 ID、标题和已知链接的 YAML 清单'
                     : name in LOCAL_VARIABLES ? LOCAL_VARIABLE_DESCRIPTIONS[name] : `插入${VARIABLES[name]}`;
         }
