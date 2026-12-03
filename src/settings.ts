@@ -1198,7 +1198,7 @@ export class FolderPickerModal extends Modal {
             const input = createArea.createEl('input', { attr: { type: 'text', placeholder: '文件夹名称', 'aria-label': '新文件夹名称', 'data-control': 'new-folder-name' } });
             input.value = this.newFolderName; input.disabled = this.creatingFolder;
             input.addEventListener('input', () => { this.newFolderName = input.value; });
-            input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void this.createFolder(); } });
+            input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && Reflect.get(event, 'keyCode') !== 229) { event.preventDefault(); void this.createFolder(); } });
             const create = createArea.createEl('button', { text: this.creatingFolder ? '创建中…' : '创建', cls: 'mod-cta' });
             create.type = 'button'; create.disabled = this.creatingFolder;
             create.addEventListener('click', () => { void this.createFolder(); });
