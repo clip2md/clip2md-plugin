@@ -4,6 +4,7 @@ import { parseDocument, isMap, isScalar } from 'yaml';
 import { preserveLocalProperties, projectLocalProperties } from './local-properties';
 import { commentLocalLink, commentProperties, isCommentSource, savedCommentProperties, withCommentProperties, type CommentSource } from './comment-source';
 import { resolveNoteTitle } from './note-title';
+import { appendMarkdownSuffix, sanitizePathSegment } from './filename';
 import { renderLocalPropertyValues, sourcePropertyKeys } from './property-template';
 import { sourceImageRequest } from './image-sources';
 import { safeArchiveSegment } from './subscription-archive';
@@ -1265,14 +1266,14 @@ export class SyncService {
         let candidate = filepath;
         let suffix = 2;
         while (vault.getAbstractFileByPath(candidate)) {
-            candidate = `${filepath.slice(0, -3)} ${suffix}.md`;
+            candidate = appendMarkdownSuffix(filepath, ` ${suffix}`);
             suffix += 1;
         }
         return candidate;
     }
 
     private taskCollisionPath(filepath: string, taskId: number): string {
-        return `${filepath.slice(0, -3)} (任务 ${taskId}).md`;
+        return appendMarkdownSuffix(filepath, ` (任务 ${taskId})`);
     }
 
     private isTaskCollisionPath(filepath: string, taskId: number): boolean {
@@ -1344,8 +1345,8 @@ export class SyncService {
         restoring: boolean,
     ): Promise<SyncResult> {
         await this.ensureFolder(vault, folder);
-        const mergedFilename = `${this.formatDateForFilename(task.created_at)}-${this.getSourceLabel(task)}.md`;
-        const targetPath = `${folder}/${this.sanitizeFilenameSegment(mergedFilename)}`;
+        const mergedBase = this.sanitizeFilenameSegment(`${this.formatDateForFilename(task.created_at)}-${this.getSourceLabel(task)}`) || `merged-${task.id}`;
+        const targetPath = `${folder}/${mergedBase}.md`;
         const block = this.buildMergeBlock(task.id, this.getNoteTitle(task), content, task);
         const mappedPath = this.taskFileMap[task.id];
         const mappedFile = mappedPath ? vault.getFileByPath(mappedPath) : null;
@@ -1938,10 +1939,15 @@ export class SyncService {
 
     private generateFilename(task: SyncTask): string {
         const resolved = this.replaceTaskVariables(this.settings.filenameTemplate || '{{created_date}}-{{title}}', task);
-        const filename = this.normalizePathTemplate(resolved).split('/').filter(Boolean).pop() || '';
+        const segments = resolved
+            .split('/')
+            .map(segment => segment.trim())
+            .filter(segment => Boolean(segment) && segment !== '.' && segment !== '..');
+        const rawFilename = segments.pop() || '';
+        const withoutExt = rawFilename.replace(/\.md$/i, '');
         const fallbackTitle = `untitled-${task.id}`;
-        const safeBase = this.sanitizeFilenameSegment(filename || fallbackTitle) || fallbackTitle;
-        return safeBase.endsWith('.md') ? safeBase : `${safeBase}.md`;
+        const safeBase = this.sanitizeFilenameSegment(withoutExt || fallbackTitle) || fallbackTitle;
+        return `${safeBase}.md`;
     }
 
     private isCommentTask(task: SyncTask): boolean {
@@ -2059,10 +2065,7 @@ export class SyncService {
     }
 
     private sanitizeFilenameSegment(value: string): string {
-        return Array.from(value, char => {
-            const code = char.charCodeAt(0);
-            return '<>:"/\\|?*'.includes(char) || code < 32 ? '_' : char;
-        }).join('').trim().substring(0, 120);
+        return sanitizePathSegment(value);
     }
 
     private normalizePathTemplate(path: string): string {

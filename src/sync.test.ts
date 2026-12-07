@@ -980,14 +980,15 @@ describe('SyncService', () => {
         expect(String(vault.content(result.filepath!))).toContain(sourceTitle);
     });
 
-    it('keeps long source titles within the existing filename and folder segment limit', async () => {
+    it('keeps long source titles within the UTF-8 byte segment limit across Android/macOS/Linux filesystems', async () => {
         const service = new SyncService(makeSettings({
             filenameTemplate: '{{source_title}}',
             imageMode: 'disabled',
         }));
         const vault = new FakeVault();
         const sourceTitle = '长'.repeat(130);
-        const safeTitle = '长'.repeat(120);
+        // 66 CJK chars = 198 UTF-8 bytes <= 200-byte segment cap (with `.md` => 201 <= 255).
+        const safeTitle = '长'.repeat(66);
 
         const result = await service.renderToVault(
             vault as never,
@@ -997,7 +998,94 @@ describe('SyncService', () => {
         );
 
         expect(result.filepath).toBe(`Clippings/${safeTitle}/${safeTitle}.md`);
+        const segments = result.filepath!.split('/');
+        for (const segment of segments) {
+            expect(Buffer.byteLength(segment, 'utf8')).toBeLessThanOrEqual(255);
+        }
         expect(String(vault.content(result.filepath!))).toContain(sourceTitle);
+    });
+
+    it('truncates long Douyin-style default filenames to <= 255 UTF-8 bytes without splitting emoji or leaving invalid characters', async () => {
+        const service = new SyncService(makeSettings({
+            titleMode: 'website',
+            filenameTemplate: NEW_DEFAULT_FILENAME_TEMPLATE,
+            frontmatterTemplate: NEW_DEFAULT_FRONTMATTER_TEMPLATE,
+            imageMode: 'disabled',
+        }));
+        const vault = new FakeVault();
+        const longDouyinTitle =
+            '不卑不亢的说话技巧，到底怎么练？ 你是不是也这样？跟领导说话像汇报，跟客户说话像求人，跟同事说话怕得罪。你以为自己天生嘴笨，其实你是把说话的“底气”弄丢了。今天不聊套路，就聊聊怎么把话说到“不卑不亢”的分寸上。\n#说话技巧 #不卑不亢 #职场沟通 #认知升级';
+        const result = await service.renderToVault(
+            vault as never,
+            makeTask({ id: 41090, display_title: longDouyinTitle, source_title: longDouyinTitle }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        const filename = result.filepath!.split('/').pop()!;
+        expect(filename.startsWith('2026-08-08-')).toBe(true);
+        expect(filename.endsWith('.md')).toBe(true);
+        expect(Buffer.byteLength(filename, 'utf8')).toBeLessThanOrEqual(203);
+
+        // Emoji sitting right on the byte boundary must never be split into a lone surrogate.
+        const emojiTitle = `${'中'.repeat(62)}🔥尾`;
+        const emojiResult = await service.renderToVault(
+            vault as never,
+            makeTask({ id: 41091, display_title: emojiTitle, source_title: emojiTitle }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        const emojiFilename = emojiResult.filepath!.split('/').pop()!;
+        expect(Buffer.byteLength(emojiFilename, 'utf8')).toBeLessThanOrEqual(203);
+        expect(Buffer.from(emojiFilename, 'utf8').toString('utf8')).toBe(emojiFilename);
+        expect(/[\uD800-\uDFFF]/.test(emojiFilename.replace(/🔥/g, ''))).toBe(false);
+
+        // DEL (0x7F), trailing dots/spaces, and `.md` suffix boundary remain clean.
+        const dirtyTitle = `测试\x7f标题...   `;
+        const dirtyResult = await service.renderToVault(
+            vault as never,
+            makeTask({ id: 41092, display_title: dirtyTitle, source_title: dirtyTitle }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        expect(dirtyResult.filepath).toBe('Clip2MD/2026-08-08-测试_标题.md');
+
+        // Existing valid <= 200-byte base names stay untouched.
+        const mediumTitle = '中'.repeat(60); // 11 + 180 = 191 bytes <= 200
+        const mediumResult = await service.renderToVault(
+            vault as never,
+            makeTask({ id: 41093, display_title: mediumTitle, source_title: mediumTitle }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        expect(mediumResult.filepath).toBe(`Clip2MD/2026-08-08-${mediumTitle}.md`);
+
+        // Collision suffixes on long filenames also stay <= 255 UTF-8 bytes and keep the task collision identity.
+        await vault.create(result.filepath!, 'unmanaged user note without task marker');
+        const collisionResult = await service.renderToVault(
+            vault as never,
+            makeTask({ id: 41094, display_title: longDouyinTitle, source_title: longDouyinTitle }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        const collisionName = collisionResult.filepath!.split('/').pop()!;
+        expect(collisionName.endsWith(' (任务 41094).md')).toBe(true);
+        expect(Buffer.byteLength(collisionName, 'utf8')).toBeLessThanOrEqual(255);
+    });
+
+    it('avoids doubling .md when a custom filename template ends with .md near the byte cap', async () => {
+        const service = new SyncService(makeSettings({
+            filenameTemplate: '{{source_title}}.md',
+            imageMode: 'disabled',
+        }));
+        const vault = new FakeVault();
+        const result = await service.renderToVault(
+            vault as never,
+            makeTask({ id: 41095, source_title: '长'.repeat(66) }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        expect(result.filepath).toBe(`Clip2MD/${'长'.repeat(66)}.md`);
+        expect(result.filepath!.endsWith('.m.md')).toBe(false);
     });
 
     it('keeps default file naming and content unchanged when the source title changes', async () => {

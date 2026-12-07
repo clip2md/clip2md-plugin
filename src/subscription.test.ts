@@ -9,7 +9,7 @@ import { SyncService, type SyncTask } from './sync';
 import type { BijiSyncSettings } from './settings';
 import { archiveConfig, fetchArchiveSnapshot, isExcluded, newSubscriptionState, type SubscriptionContext } from './subscriptions';
 import { documentMetadata, region } from './subscription-document';
-import { rebuildSubscriptionArchive, collidingSubscriptions } from './subscription-archive';
+import { archiveFolder, rebuildSubscriptionArchive, collidingSubscriptions } from './subscription-archive';
 import { sha256, verifySavedSyncProof } from './saved-sync-proof';
 import BijiSyncPlugin from './main';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -183,6 +183,11 @@ describe('subscription archive integration', () => {
         expect(isExcluded(a, config)).toBe(true);
         expect(isExcluded({ ...a, kind: 'comment_supplement' }, config)).toBe(true);
         expect(isExcluded({ kind: 'daily_report', account_id: 'account-a', report_date: '2026-10-14' }, config)).toBe(false);
+        const longBlogger = archiveFolder({ ...context, remark: `${'博'.repeat(90)}🔥` }, config);
+        for (const segment of longBlogger.split('/')) {
+            expect(Buffer.byteLength(segment, 'utf8')).toBeLessThanOrEqual(200);
+            expect(Buffer.from(segment, 'utf8').toString('utf8')).toBe(segment);
+        }
     });
 
     it('clears deleted works from an existing index and preserves user index annotations', async () => {

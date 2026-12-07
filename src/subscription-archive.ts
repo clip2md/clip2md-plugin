@@ -2,12 +2,13 @@ import { TFile, type App } from 'obsidian';
 import { parseDocument } from 'yaml';
 import { documentMetadata, ensureArchiveFolder, managedRegion, region, verifiedRegion, type ManagedMetadata, SubscriptionConflict, backupSubscription } from './subscription-document';
 import { isArchiveRecord, positiveId, bloggerName, type ArchiveConfig, type SubscriptionContext, type SubscriptionDeviceState } from './subscriptions';
+import { sanitizePathSegment } from './filename';
 
 export interface LocalSubscriptionNote { file: TFile; metadata: ManagedMetadata; }
 export interface IndexConflict { id: number; path: string; current: string; proposed: string; }
 export function safeArchiveSegment(value: string): string {
-    const segment = Array.from(value, char => char.charCodeAt(0) < 32 || /[\\/:*?"<>|]/.test(char) ? '_' : char).join('').trim().slice(0, 120);
-    return !segment || segment === '.' || segment === '..' ? '未知' : segment;
+    const segment = sanitizePathSegment(value);
+    return segment || '未知';
 }
 export function archiveFolder(context: SubscriptionContext, config: ArchiveConfig): string {
     const template = config.bloggers[String(context.subscription_id)]?.folder || config.folderTemplate;
