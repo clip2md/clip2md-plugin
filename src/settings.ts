@@ -82,11 +82,55 @@ const SYNC_INTERVAL_OPTIONS = [
     { value: '1440', label: '24 小时' },
 ];
 
-const FOLDER_PRESETS = [
-    { label: '全部放在一个目录', targetFolder: 'Clip2MD', filenameTemplate: '{{created_date}}-{{note_title}}' },
-    { label: '按日期', targetFolder: 'Clip2MD/{{created_date}}', filenameTemplate: '{{note_title}}' },
-    { label: '按来源/日期', targetFolder: 'Clip2MD/{{source}}/{{created_date}}', filenameTemplate: '{{note_title}}' },
+export interface FolderPreset {
+    label: string;
+    targetFolder: string;
+    folderSuffix: string;
+    filenameTemplate: string;
+}
+
+export const FOLDER_PRESETS: readonly FolderPreset[] = [
+    { label: '全部放在一个目录', targetFolder: 'Clip2MD', folderSuffix: '', filenameTemplate: '{{created_date}}-{{note_title}}' },
+    { label: '按日期', targetFolder: 'Clip2MD/{{created_date}}', folderSuffix: '{{created_date}}', filenameTemplate: '{{note_title}}' },
+    { label: '按来源/日期', targetFolder: 'Clip2MD/{{source}}/{{created_date}}', folderSuffix: '{{source}}/{{created_date}}', filenameTemplate: '{{note_title}}' },
 ];
+
+function stripPresetFolderSuffix(folder: string): string {
+    const normalized = folder.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
+    if (!normalized) return '';
+    for (const suffix of ['{{source}}/{{created_date}}', '{{created_date}}']) {
+        if (normalized === suffix) return '';
+        if (normalized.endsWith(`/${suffix}`)) {
+            return normalized.slice(0, -(suffix.length + 1)).replace(/\/+$/g, '');
+        }
+    }
+    return normalized;
+}
+
+export function resolvePresetTargetFolder(currentTargetFolder: string, preset: FolderPreset): string {
+    const base = stripPresetFolderSuffix(currentTargetFolder);
+    if (!base || base.includes('{{')) {
+        return preset.targetFolder;
+    }
+    return preset.folderSuffix ? `${base}/${preset.folderSuffix}` : base;
+}
+
+export function findMatchingFolderPresetIndex(targetFolder: string, filenameTemplate: string): string {
+    const normalizedFolder = targetFolder.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
+    const normalizedFilename = filenameTemplate.trim();
+    if (!normalizedFolder) return '';
+    const index = FOLDER_PRESETS.findIndex((preset) => {
+        if (preset.filenameTemplate !== normalizedFilename) return false;
+        if (!preset.folderSuffix) {
+            return !normalizedFolder.includes('{{');
+        }
+        if (normalizedFolder === preset.folderSuffix) return true;
+        if (!normalizedFolder.endsWith(`/${preset.folderSuffix}`)) return false;
+        const base = normalizedFolder.slice(0, -(preset.folderSuffix.length + 1));
+        return Boolean(base) && !base.includes('{{');
+    });
+    return index >= 0 ? String(index) : '';
+}
 
 export const LEGACY_TAGGED_FRONTMATTER_TEMPLATE = `---
 title: "{{title}}"
@@ -745,8 +789,11 @@ export class BijiSyncSettingTab extends PluginSettingTab {
                         const trimmed = value.trim();
                         this.plugin.settings.targetFolder = trimmed;
                         await this.plugin.saveSettings();
-                        this.syncFolderInputs(containerEl, trimmed);
+                        const root = this.activeContainerEl || containerEl;
+                        this.syncFolderInputs(root, trimmed);
                         this.updateFolderReminder(trimmed);
+                        this.updatePreview(root);
+                        this.syncPresetDropdown(root);
                     });
                 }))
             .addExtraButton(btn => btn
@@ -931,34 +978,31 @@ export class BijiSyncSettingTab extends PluginSettingTab {
             .setName('文件夹/文件名预设')
             .setDesc('快速应用推荐的输出组织方式')
             .addDropdown(dropdown => {
+                dropdown.selectEl.dataset.control = 'folder-preset';
                 dropdown.addOption('', '选择预设');
                 FOLDER_PRESETS.forEach((preset, index) => {
                     dropdown.addOption(String(index), preset.label);
                 });
+                dropdown.setValue(findMatchingFolderPresetIndex(
+                    this.plugin.settings.targetFolder,
+                    this.plugin.settings.filenameTemplate,
+                ));
                 dropdown.onChange((value) => {
                     this.runAsync(async () => {
                         if (value === '') return;
                         const preset = FOLDER_PRESETS[Number(value)];
                         if (!preset) return;
-                        const folderWasEmpty = !this.plugin.settings.targetFolder;
-                        // 只保存文件名模板，文件夹由用户确认后保存
+                        const root = this.activeContainerEl || containerEl;
+                        const nextTargetFolder = resolvePresetTargetFolder(this.plugin.settings.targetFolder, preset);
+                        this.plugin.settings.targetFolder = nextTargetFolder;
                         this.plugin.settings.filenameTemplate = preset.filenameTemplate;
                         await this.plugin.saveSettings();
-                        // 更新文件夹输入框的显示值（不保存到设置）
-                        (this.activeContainerEl || containerEl).querySelectorAll<HTMLInputElement>('input[placeholder="留空则不同步"]').forEach(input => {
-                            input.value = preset.targetFolder;
-                        });
-                        const filenameInput = containerEl.querySelector<HTMLInputElement>(`input[placeholder="${NEW_DEFAULT_FILENAME_TEMPLATE}"]`);
+                        this.syncFolderInputs(root, nextTargetFolder);
+                        this.updateFolderReminder(nextTargetFolder);
+                        const filenameInput = root.querySelector<HTMLInputElement>(`input[placeholder="${NEW_DEFAULT_FILENAME_TEMPLATE}"]`);
                         if (filenameInput) filenameInput.value = preset.filenameTemplate;
-                        this.updatePreview(containerEl);
-                        // 如果文件夹之前为空，滚动到文件夹区域，滚动结束后闪烁提醒
-                        if (folderWasEmpty) {
-                            this.folderSettingEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            this.insertFolderReminder();
-                            this.plugin.timers.setTimeout(() => {
-                                this.flashFolderInput(containerEl);
-                            }, 500, 'settings-ui');
-                        }
+                        this.updatePreview(root);
+                        this.syncPresetDropdown(root);
                     });
                 });
             });
@@ -973,7 +1017,9 @@ export class BijiSyncSettingTab extends PluginSettingTab {
                     this.runAsync(async () => {
                         this.plugin.settings.filenameTemplate = value.trim() || NEW_DEFAULT_FILENAME_TEMPLATE;
                         await this.plugin.saveSettings();
-                        this.updatePreview(containerEl);
+                        const root = this.activeContainerEl || containerEl;
+                        this.updatePreview(root);
+                        this.syncPresetDropdown(root);
                     });
                 }));
 
@@ -1053,9 +1099,18 @@ export class BijiSyncSettingTab extends PluginSettingTab {
         this.noteContent = new NoteContentSettings(this.plugin, containerEl, this.noteContentState || (this.noteContentState = {}));
     }
 
+    private syncPresetDropdown(containerEl: HTMLElement) {
+        const presetSelect = (this.activeContainerEl || containerEl).querySelector<HTMLSelectElement>('[data-control="folder-preset"]');
+        if (!presetSelect) return;
+        presetSelect.value = findMatchingFolderPresetIndex(
+            this.plugin.settings.targetFolder,
+            this.plugin.settings.filenameTemplate,
+        );
+    }
+
     private updatePreview(containerEl: HTMLElement) {
         // 更新预览区域显示
-        const previewEl = containerEl.querySelector('.clip2md-path-preview');
+        const previewEl = (this.activeContainerEl || containerEl).querySelector('.clip2md-path-preview');
         if (previewEl) {
             const preview = this.plugin.getTemplatePreview();
             previewEl.textContent = `示例目录：${preview.folder}\n示例文件：${preview.filename}`;
@@ -1084,19 +1139,6 @@ export class BijiSyncSettingTab extends PluginSettingTab {
         } else if (!existing) {
             this.insertFolderReminder();
         }
-    }
-
-    private flashFolderInput(containerEl: HTMLElement) {
-        // 对整个设置项行做闪烁，确保视觉上可见
-        const target = this.folderSettingEl || containerEl.querySelector<HTMLInputElement>('input[placeholder="留空则不同步"]');
-        if (!target) return;
-        target.classList.remove('clip2md-flash');
-        // 强制重排以重新触发动画
-        void target.offsetWidth;
-        target.classList.add('clip2md-flash');
-        target.addEventListener('animationend', () => {
-            target.classList.remove('clip2md-flash');
-        }, { once: true });
     }
 
 }

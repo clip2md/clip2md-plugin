@@ -1,7 +1,17 @@
 // @vitest-environment jsdom
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type BijiSyncPlugin from './main';
-import { BijiSyncSettingTab, DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, DEFAULT_FRONTMATTER_TEMPLATE, NEW_DEFAULT_FRONTMATTER_TEMPLATE, type BijiSyncSettings } from './settings';
+import {
+    BijiSyncSettingTab,
+    DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE,
+    DEFAULT_FRONTMATTER_TEMPLATE,
+    FOLDER_PRESETS,
+    NEW_DEFAULT_FILENAME_TEMPLATE,
+    NEW_DEFAULT_FRONTMATTER_TEMPLATE,
+    findMatchingFolderPresetIndex,
+    resolvePresetTargetFolder,
+    type BijiSyncSettings,
+} from './settings';
 import { SyncService } from './sync';
 import { NoteContentSettings } from './note-content-settings';
 import { parse } from 'yaml';
@@ -447,6 +457,79 @@ describe('unified note content settings', () => {
         expect(descriptions.some(description => description?.includes('{{note_title}} 跟随标题选择'))).toBe(true);
         expect(container.textContent).toContain('示例目录：Clip2MD/示例原文');
         expect(container.textContent).toContain('示例文件：示例原文-Clip2MD 使用示例.md');
+    });
+
+    it('persists targetFolder and filenameTemplate when selecting the by-date preset and updates preview and reminder', async () => {
+        const { tab, plugin, container } = settingsPage();
+        tab['activeContainerEl'] = container;
+        plugin.settings.targetFolder = '';
+        plugin.settings.filenameTemplate = NEW_DEFAULT_FILENAME_TEMPLATE;
+        tab['renderBasicSettings'](container);
+        tab['renderAdvancedContent'](container);
+
+        expect(container.querySelector('.clip2md-folder-reminder')).not.toBeNull();
+        const presetSelect = container.querySelector<HTMLSelectElement>('[data-control="folder-preset"]')!;
+        const folderInput = container.querySelector<HTMLInputElement>('input[placeholder="留空则不同步"]')!;
+        const filenameInput = container.querySelector<HTMLInputElement>(`input[placeholder="${NEW_DEFAULT_FILENAME_TEMPLATE}"]`)!;
+        expect(presetSelect.value).toBe('');
+
+        presetSelect.value = '1';
+        presetSelect.dispatchEvent(new Event('change'));
+        await Promise.resolve();
+
+        expect(plugin.settings.targetFolder).toBe('Clip2MD/{{created_date}}');
+        expect(plugin.settings.filenameTemplate).toBe('{{note_title}}');
+        expect(plugin.saveSettings).toHaveBeenCalledTimes(1);
+        expect(folderInput.value).toBe('Clip2MD/{{created_date}}');
+        expect(filenameInput.value).toBe('{{note_title}}');
+        expect(presetSelect.value).toBe('1');
+        expect(container.querySelector('.clip2md-folder-reminder')).toBeNull();
+        expect(container.querySelector('.clip2md-path-preview')?.textContent).toContain('示例目录：Clip2MD/2026-08-08');
+        expect(container.querySelector('.clip2md-path-preview')?.textContent).toContain('示例文件：网站展示标题.md');
+    });
+
+    it('preserves custom base folders across presets and syncs preview and preset state on manual edits', async () => {
+        const { tab, plugin, container } = settingsPage();
+        tab['activeContainerEl'] = container;
+        plugin.settings.targetFolder = '我的知识库/剪藏';
+        plugin.settings.filenameTemplate = NEW_DEFAULT_FILENAME_TEMPLATE;
+        tab['renderBasicSettings'](container);
+        tab['renderAdvancedContent'](container);
+
+        const presetSelect = container.querySelector<HTMLSelectElement>('[data-control="folder-preset"]')!;
+        const folderInput = container.querySelector<HTMLInputElement>('input[placeholder="留空则不同步"]')!;
+        expect(presetSelect.value).toBe('0');
+
+        presetSelect.value = '1';
+        presetSelect.dispatchEvent(new Event('change'));
+        await Promise.resolve();
+        expect(plugin.settings.targetFolder).toBe('我的知识库/剪藏/{{created_date}}');
+        expect(folderInput.value).toBe('我的知识库/剪藏/{{created_date}}');
+        expect(container.querySelector('.clip2md-path-preview')?.textContent).toContain('示例目录：我的知识库/剪藏/2026-08-08');
+
+        presetSelect.value = '2';
+        presetSelect.dispatchEvent(new Event('change'));
+        await Promise.resolve();
+        expect(plugin.settings.targetFolder).toBe('我的知识库/剪藏/{{source}}/{{created_date}}');
+        expect(container.querySelector('.clip2md-path-preview')?.textContent).toContain('示例目录：我的知识库/剪藏/微信公众号/2026-08-08');
+
+        presetSelect.value = '0';
+        presetSelect.dispatchEvent(new Event('change'));
+        await Promise.resolve();
+        expect(plugin.settings.targetFolder).toBe('我的知识库/剪藏');
+        expect(plugin.settings.filenameTemplate).toBe(NEW_DEFAULT_FILENAME_TEMPLATE);
+
+        folderInput.value = '我的知识库/剪藏/{{source_title}}';
+        folderInput.dispatchEvent(new Event('input'));
+        await Promise.resolve();
+        expect(plugin.settings.targetFolder).toBe('我的知识库/剪藏/{{source_title}}');
+        expect(presetSelect.value).toBe('');
+        expect(container.querySelector('.clip2md-path-preview')?.textContent).toContain('示例目录：我的知识库/剪藏/示例原文');
+
+        expect(resolvePresetTargetFolder('我的知识库/{{source_title}}', FOLDER_PRESETS[1])).toBe('Clip2MD/{{created_date}}');
+        expect(findMatchingFolderPresetIndex('Clip2MD/{{created_date}}', '{{note_title}}')).toBe('1');
+        expect(findMatchingFolderPresetIndex('Clip2MD/{{source}}/{{created_date}}', '{{note_title}}')).toBe('2');
+        expect(findMatchingFolderPresetIndex('Clip2MD', '{{note_title}}')).toBe('');
     });
 
 });
