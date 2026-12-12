@@ -1,8 +1,10 @@
 import { withSourcePropertyTemplate } from './property-template';
+import { LOCAL_PROPERTY_NAMES, type LocalField } from './companion-protocol';
 import { LOCAL_VARIABLES, LOCAL_VARIABLE_DESCRIPTIONS, LOCAL_BODY_VARIABLES, desktopTokens } from './desktop-variables';
 import { Platform, Notice, Component, MarkdownRenderer, parseYaml, Setting, type EventRef, type Events } from 'obsidian';
 import type BijiSyncPlugin from './main';
 import { DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, NEW_DEFAULT_FRONTMATTER_TEMPLATE } from './settings';
+import { SyncService, validateFrontmatterTemplate, type FrontmatterValidationResult } from './sync';
 
 type TemplateKey = 'template' | 'frontmatterTemplate' | 'dailyMergeFrontmatterTemplate';
 export interface NoteContentViewState {
@@ -10,6 +12,12 @@ export interface NoteContentViewState {
     target?: 'single' | 'daily';
     source?: boolean;
     undoBody?: string;
+}
+export interface PropertyInsertionResult {
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+    alreadyPresent?: boolean;
 }
 const VARIABLES: Record<string, string> = {
     content: '所选同步内容', note_content: '智能笔记', source_content: '原文',
@@ -21,6 +29,150 @@ const VARIABLES: Record<string, string> = {
 };
 const BODY_KEYS = ['note_title', 'content', 'note_content', 'source_content', 'source_content_highlighted', 'highlights', 'title', 'source_title', 'source_title_or_title', 'display_title', 'source', 'date', 'created_at', 'created_date', 'duration', 'content_type', 'url', 'task_id', 'tags'];
 const PROPERTY_KEYS = ['note_title', 'title', 'source_title', 'source_title_or_title', 'display_title', 'source_date', 'created_at', 'source', 'duration', 'content_type', 'url', 'task_id', 'tags'];
+const UNQUOTED_PROPERTY_VARIABLES = new Set(['tags', 'ai_entities', 'task_id', 'task_count', 'task_ids', 'tasks']);
+const PROPERTY_DEFAULT_KEYS: Record<string, string> = {
+    note_title: 'title', title: 'title', source_title: 'source_title', source_title_or_title: 'source_title',
+    display_title: 'display_title', source_date: 'date', date: 'date', created_at: 'created_at',
+    source: 'source', duration: 'duration', content_type: 'content_type', url: 'url',
+    task_id: 'task_id', tags: 'tags', ai_folder: 'ai_folder', ai_summary: 'ai_summary',
+    ai_one_liner: 'ai_one_liner', ai_entities: 'ai_entities',
+    task_count: 'task_count', task_ids: 'task_ids', tasks: 'tasks',
+};
+
+function isUnquotedPropertyVariable(name: string): boolean {
+    return UNQUOTED_PROPERTY_VARIABLES.has(name) || name.startsWith('local_');
+}
+
+function collectYamlKeys(yamlBody: string): Set<string> {
+    const keys = new Set<string>();
+    for (const match of yamlBody.matchAll(/^[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^:\r\n#]+?))[ \t]*:/gm)) {
+        const key = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+        if (key) keys.add(key);
+    }
+    return keys;
+}
+
+function choosePropertyKey(yamlBody: string, name: string): { key: string; serialized: string } {
+    const existing = collectYamlKeys(yamlBody);
+    if (name.startsWith('local_')) {
+        const localField = name.slice('local_'.length) as LocalField;
+        const label = LOCAL_PROPERTY_NAMES[localField];
+        if (label) {
+            if (!existing.has(label)) return { key: label, serialized: JSON.stringify(label) };
+            let index = 2;
+            while (existing.has(`${label}_${index}`)) index++;
+            return { key: `${label}_${index}`, serialized: JSON.stringify(`${label}_${index}`) };
+        }
+    }
+    const base = PROPERTY_DEFAULT_KEYS[name] || name;
+    const candidates = base === name ? [base] : [base, name];
+    for (const candidate of candidates) {
+        if (!existing.has(candidate)) return { key: candidate, serialized: candidate };
+    }
+    let index = 2;
+    while (existing.has(`${base}_${index}`)) index++;
+    const next = `${base}_${index}`;
+    return { key: next, serialized: next };
+}
+
+function formatPropertyLine(yamlBody: string, name: string): string {
+    const { serialized } = choosePropertyKey(yamlBody, name);
+    if (name === 'tasks') return `${serialized}:\n{{tasks}}`;
+    return isUnquotedPropertyVariable(name)
+        ? `${serialized}: {{${name}}}`
+        : `${serialized}: "{{${name}}}"`;
+}
+
+function hasOddUnescapedQuotes(text: string, quote: '"' | '\''): boolean {
+    let count = 0;
+    for (let index = 0; index < text.length; index++) {
+        if (text[index] === '\\' && quote === '"') {
+            index++;
+            continue;
+        }
+        if (text[index] === quote) count++;
+    }
+    return count % 2 === 1;
+}
+
+/** Insert a variable into a YAML frontmatter editor without corrupting `---` delimiters or quoting rules. */
+export function insertPropertyVariable(
+    current: string,
+    selectionStart: number,
+    selectionEnd: number,
+    name: string,
+): PropertyInsertionResult {
+    const token = `{{${name}}}`;
+    const start = Math.max(0, Math.min(selectionStart, current.length));
+    const end = Math.max(start, Math.min(selectionEnd, current.length));
+
+    if (!current.trim()) {
+        const line = formatPropertyLine('', name);
+        const value = `---\n${line}\n---`;
+        const cursor = 4 + line.length;
+        return { value, selectionStart: cursor, selectionEnd: cursor };
+    }
+
+    const block = /^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n?---[ \t]*(?:\r?\n)*)$/.exec(current);
+    if (!block) {
+        const value = current.slice(0, start) + token + current.slice(end);
+        const cursor = start + token.length;
+        return { value, selectionStart: cursor, selectionEnd: cursor };
+    }
+
+    const open = block[1];
+    const inner = block[2];
+    const close = block[3];
+    const innerStart = open.length;
+    const innerEnd = innerStart + inner.length;
+    const appendBeforeClose = (): PropertyInsertionResult => {
+        const existingOffset = inner.indexOf(token);
+        if (existingOffset >= 0) {
+            const pos = innerStart + existingOffset;
+            return { value: current, selectionStart: pos, selectionEnd: pos + token.length, alreadyPresent: true };
+        }
+        const line = formatPropertyLine(inner, name);
+        const trimmedInner = inner.replace(/\r?\n$/, '');
+        const nextInner = trimmedInner ? `${trimmedInner}\n${line}` : line;
+        const normalizedClose = close.startsWith('\n') || close.startsWith('\r') ? close : `\n${close}`;
+        const value = `${open}${nextInner}${normalizedClose}`;
+        const cursor = innerStart + nextInner.length;
+        return { value, selectionStart: cursor, selectionEnd: cursor };
+    };
+
+    if (start < innerStart || end > innerEnd) {
+        return appendBeforeClose();
+    }
+
+    const lineStart = Math.max(innerStart, current.lastIndexOf('\n', start - 1) + 1);
+    const nextNewline = current.indexOf('\n', end);
+    const lineEnd = nextNewline === -1 || nextNewline > innerEnd ? innerEnd : nextNewline;
+    const beforeOnLine = current.slice(lineStart, start);
+    const afterOnLine = current.slice(end, lineEnd);
+
+    if (!beforeOnLine.trim() && !afterOnLine.trim()) {
+        const line = formatPropertyLine(inner, name);
+        const value = current.slice(0, start) + line + current.slice(end);
+        const cursor = start + line.length;
+        return { value, selectionStart: cursor, selectionEnd: cursor };
+    }
+
+    const colonIndex = beforeOnLine.indexOf(':');
+    if (colonIndex >= 0) {
+        const valuePrefix = beforeOnLine.slice(colonIndex + 1);
+        const inDoubleQuotes = hasOddUnescapedQuotes(valuePrefix, '"');
+        const inSingleQuotes = !inDoubleQuotes && hasOddUnescapedQuotes(valuePrefix, '\'');
+        const needsSpace = valuePrefix.length === 0;
+        const insertion = inDoubleQuotes || inSingleQuotes || isUnquotedPropertyVariable(name)
+            ? `${needsSpace ? ' ' : ''}${token}`
+            : `${needsSpace ? ' ' : ''}"${token}"`;
+        const value = current.slice(0, start) + insertion + current.slice(end);
+        const cursor = start + insertion.length;
+        return { value, selectionStart: cursor, selectionEnd: cursor };
+    }
+
+    return appendBeforeClose();
+}
 
 /** A single owner for editor state, validation, and the final-note preview. */
 export class NoteContentSettings {
@@ -103,6 +255,7 @@ export class NoteContentSettings {
         this.editor('template', '正文布局', '属性之后的正文。{{content}} 跟随上方的同步内容选择。', BODY_KEYS);
         this.saveStatus = this.el(this.details, 'p', '修改自动保存', 'setting-item-description');
         this.saveStatus.setAttribute('role', 'status');
+        this.syncInitialValidationStatus();
         new Setting(this.root).setName('最终笔记预览').addDropdown(dropdown => dropdown
             .addOption('note', '笔记效果').addOption('source', 'Markdown 源码')
             .setValue(state.source ? 'source' : 'note').onChange(value => {
@@ -145,13 +298,15 @@ export class NoteContentSettings {
         input.className = 'clip2md-template-editor';
         this.editors.set(key, input);
         input.addEventListener('input', () => {
-            this.plugin.settings[key] = input.value;
             if (key === 'template') this.state.undoBody = undefined;
-            this.changed();
+            this.onEditorChange(key);
         });
         const tools = this.el(section, 'details', '', 'clip2md-content-variables');
         this.el(tools, 'summary', '插入变量');
         const list = this.el(tools, 'div', '', 'clip2md-template-toolbar');
+        if (key !== 'template') {
+            this.el(tools, 'p', '点击变量会自动安全插入到属性区；文本变量需加双引号（如 "{{note_title}}"），数组和数字变量（如 {{tags}}、{{task_id}}）不加引号。', 'setting-item-description');
+        }
         if (Platform.isDesktopApp) this.el(tools, 'p', '本地字段由本地剪藏扩展采集，未取得的字段会留空；互动数量是采集时的快照。', 'setting-item-description');
         for (const name of [...variables, ...(Platform.isDesktopApp && key !== "dailyMergeFrontmatterTemplate" ? Object.keys(LOCAL_VARIABLES).filter(name => key === "template" || !LOCAL_BODY_VARIABLES.includes(name)) : [])]) {
             const token = `{{${name}}}`;
@@ -160,45 +315,74 @@ export class NoteContentSettings {
                 if (name in LOCAL_VARIABLES && (!this.plugin.companion?.enabled() || !(this.plugin.companion.snapshot()?.readyFeatures || []).includes(name.startsWith("local_transcript") || name === "local_transcribed_at" ? "transcription" : "metadata"))) { new Notice("桌面扩展未开启或能力未准备好，请打开桌面扩展设置完成检查"); return; }
                 const start = input.selectionStart;
                 const end = input.selectionEnd;
-                input.value = input.value.slice(0, start) + token + input.value.slice(end);
-                input.focus();
-                input.setSelectionRange(start + token.length, start + token.length);
-                this.plugin.settings[key] = input.value;
-                if (key === 'template') this.state.undoBody = undefined;
-                this.changed();
+                if (key === 'template') {
+                    input.value = input.value.slice(0, start) + token + input.value.slice(end);
+                    input.focus();
+                    input.setSelectionRange(start + token.length, start + token.length);
+                    this.state.undoBody = undefined;
+                    this.onEditorChange(key);
+                } else {
+                    const inserted = insertPropertyVariable(input.value, start, end, name);
+                    input.value = inserted.value;
+                    input.focus();
+                    input.setSelectionRange(inserted.selectionStart, inserted.selectionEnd);
+                    if (inserted.alreadyPresent) {
+                        this.setSaveStatus(`属性模板已包含 ${token}，已定位到对应位置。`, 'warning');
+                    } else {
+                        this.onEditorChange(key);
+                    }
+                }
             });
             button.className = 'clip2md-chip-button';
             if (name in LOCAL_VARIABLES) this.el(parent, 'small', LOCAL_VARIABLE_DESCRIPTIONS[name], 'setting-item-description');
             button.title = name === 'content' ? '根据上方选择插入完整内容、智能笔记或原文'
                 : name === 'highlights' ? '插入划线摘录与批注引用块'
                 : name === 'source_content_highlighted' ? '插入将划线内容包裹为 ==高亮== 的原文'
-                : name === 'tasks' ? '含任务 ID、标题和已知链接的 YAML 清单'
+                : name === 'tasks' ? '含任务 ID、标题和已知链接的 YAML 清单（无需加引号）'
+                : key !== 'template' && UNQUOTED_PROPERTY_VARIABLES.has(name) ? `插入${VARIABLES[name]}（YAML 数组或数字，无需加引号）`
+                : key !== 'template' && !(name in LOCAL_VARIABLES) ? `插入${VARIABLES[name]}（YAML 文本，建议保留双引号）`
                     : name in LOCAL_VARIABLES ? LOCAL_VARIABLE_DESCRIPTIONS[name] : `插入${VARIABLES[name]}`;
         }
         this.button(section, key === 'template' ? '恢复标准正文' : '恢复默认属性', () => {
-            if (key === 'template') this.state.undoBody = this.plugin.settings.template;
+            if (key === 'template') this.state.undoBody = this.draft('template');
             this.setTemplate(key, key === 'template' ? '{{content}}'
                 : key === 'frontmatterTemplate' ? this.plugin.companion?.enabled() ? withSourcePropertyTemplate(NEW_DEFAULT_FRONTMATTER_TEMPLATE) : NEW_DEFAULT_FRONTMATTER_TEMPLATE : DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE);
         });
     }
 
-    private setTemplate(key: TemplateKey, value: string) {
-        this.plugin.settings[key] = value;
-        if(key==='frontmatterTemplate'&&this.plugin.companion?.enabled())this.plugin.settings.sourcePropertiesTemplateInitialized=true;
-        const editor = this.editors.get(key);
-        if (editor) editor.value = value;
-        this.changed();
+    private draft(key: TemplateKey): string {
+        return this.editors.get(key)?.value ?? this.plugin.settings[key];
     }
 
-    private changed() {
-        this.updateControls();
-        const save = ++this.saveRevision;
-        this.saveStatus.textContent = '保存中…';
-        void this.plugin.saveSettings().then(() => {
-            if (!this.disposed && save === this.saveRevision) this.saveStatus.textContent = '已保存';
-        }).catch(() => {
-            if (!this.disposed && save === this.saveRevision) this.saveStatus.textContent = '保存失败，请修改后重试。';
-        });
+    private validateEditor(key: TemplateKey, value: string): FrontmatterValidationResult {
+        if (key === 'template') return this.plugin.validateTemplate(value);
+        return validateFrontmatterTemplate(value, key === 'dailyMergeFrontmatterTemplate' ? 'daily' : 'single', this.plugin.settings);
+    }
+
+    private syncInitialValidationStatus() {
+        for (const key of ['frontmatterTemplate', 'dailyMergeFrontmatterTemplate', 'template'] as TemplateKey[]) {
+            const check = this.validateEditor(key, this.draft(key));
+            if (!check.valid) {
+                this.setSaveStatus(`当前配置存在无效模板：${check.message}`, 'error');
+                return;
+            }
+        }
+    }
+
+    private setSaveStatus(text: string, tone: 'normal' | 'warning' | 'error' = 'normal') {
+        this.saveStatus.textContent = text;
+        this.saveStatus.toggleClass('clip2md-save-status-warning', tone === 'warning');
+        this.saveStatus.toggleClass('clip2md-save-status-error', tone === 'error');
+    }
+
+    private setTemplate(key: TemplateKey, value: string) {
+        if (key === 'frontmatterTemplate' && this.plugin.companion?.enabled()) this.plugin.settings.sourcePropertiesTemplateInitialized = true;
+        const editor = this.editors.get(key);
+        if (editor) editor.value = value;
+        this.onEditorChange(key);
+    }
+
+    private scheduleRefresh() {
         this.plugin.timers.clearTimeout(this.timer);
         // Invalidate a slow Markdown render as soon as the input changes.
         this.revision++;
@@ -207,10 +391,47 @@ export class NoteContentSettings {
         this.timer = this.plugin.timers.setTimeout(() => this.refresh(), 300, 'settings-ui');
     }
 
+    private onEditorChange(key: TemplateKey) {
+        const value = this.draft(key);
+        const validation = this.validateEditor(key, value);
+        if (!validation.valid) {
+            this.updateControls();
+            this.setSaveStatus(`未保存：${validation.message}（上次有效配置已保留）`, 'error');
+            this.scheduleRefresh();
+            return;
+        }
+        this.plugin.settings[key] = value;
+        this.changed(validation.warning);
+    }
+
+    private changed(warning?: string) {
+        this.updateControls();
+        const save = ++this.saveRevision;
+        this.setSaveStatus('保存中…');
+        void this.plugin.saveSettings().then(() => {
+            if (this.disposed || save !== this.saveRevision) return;
+            const invalidKey = (['frontmatterTemplate', 'dailyMergeFrontmatterTemplate', 'template'] as TemplateKey[])
+                .find(item => !this.validateEditor(item, this.draft(item)).valid);
+            if (invalidKey) {
+                const err = this.validateEditor(invalidKey, this.draft(invalidKey)).message;
+                this.setSaveStatus(`未保存无效草稿：${err}`, 'error');
+            } else if (warning) {
+                this.setSaveStatus(`已保存（提示：${warning}）`, 'warning');
+            } else {
+                this.setSaveStatus('已保存');
+            }
+        }).catch(() => {
+            if (!this.disposed && save === this.saveRevision) this.setSaveStatus('保存失败，请修改后重试。', 'error');
+        });
+        this.scheduleRefresh();
+    }
+
     private updateControls() {
         const local = [...this.editors.values()].flatMap(input => desktopTokens(input.value));
-        if (Platform.isDesktopApp && local.length && !this.plugin.companion?.enabled()) this.saveStatus && (this.saveStatus.textContent = '模板含桌面变量，但扩展未开启或不可用；相关字段暂不可使用，请打开桌面扩展设置。');
-        const custom = !this.plugin.settings.template.includes('{{content}}');
+        if (Platform.isDesktopApp && local.length && !this.plugin.companion?.enabled() && this.saveStatus && !this.saveStatus.classList.contains('clip2md-save-status-error')) {
+            this.setSaveStatus('模板含桌面变量，但扩展未开启或不可用；相关字段暂不可使用，请打开桌面扩展设置。', 'warning');
+        }
+        const custom = !this.draft('template').includes('{{content}}');
         this.modeControl.disabled = custom;
         this.modeControl.value = this.plugin.settings.syncContentMode;
         this.orderControl.disabled = custom || this.plugin.settings.syncContentMode !== 'full';
@@ -235,6 +456,29 @@ export class NoteContentSettings {
 
     refreshPreview() { this.refresh(); }
 
+    private renderDraftPreview(target: 'single' | 'daily'): string {
+        const bodyDraft = this.draft('template');
+        const singleDraft = this.draft('frontmatterTemplate');
+        const dailyDraft = this.draft('dailyMergeFrontmatterTemplate');
+        const hasUnsavedDraft = bodyDraft !== this.plugin.settings.template
+            || singleDraft !== this.plugin.settings.frontmatterTemplate
+            || dailyDraft !== this.plugin.settings.dailyMergeFrontmatterTemplate;
+        try {
+            if (!hasUnsavedDraft) {
+                return this.plugin.renderTemplatePreview(target);
+            }
+            const previewService = new SyncService({
+                ...this.plugin.settings,
+                template: bodyDraft,
+                frontmatterTemplate: singleDraft,
+                dailyMergeFrontmatterTemplate: dailyDraft,
+            });
+            return previewService.renderTemplatePreview(bodyDraft, target);
+        } catch {
+            return target === 'daily' ? dailyDraft : singleDraft;
+        }
+    }
+
     private refresh() {
         if (this.disposed) return;
         this.updateControls();
@@ -242,25 +486,33 @@ export class NoteContentSettings {
         this.renderer?.unload();
         this.renderer = null;
         this.preview.replaceChildren();
-        const validation = this.plugin.validateTemplate(this.plugin.settings.template);
+        const bodyDraft = this.draft('template');
+        const validation = this.plugin.validateTemplate(bodyDraft);
         if (!validation.valid) {
             this.el(this.preview, 'p', validation.message, 'clip2md-template-error').setAttribute('role', 'alert');
             this.button(this.preview, '定位到正文模板', () => this.focusEditor('template'));
             return;
         }
-        const markdown = this.plugin.renderTemplatePreview(this.state.target || 'single');
+        const target = this.state.target || 'single';
+        const propKey: TemplateKey = target === 'daily' ? 'dailyMergeFrontmatterTemplate' : 'frontmatterTemplate';
+        const propValidation = this.validateEditor(propKey, this.draft(propKey));
+        const markdown = this.renderDraftPreview(target);
         const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
         let properties: Record<string, unknown> = {};
-        let yamlError = '';
-        try {
-            if (!match) throw new Error('属性模板需以 --- 开始并以 --- 结束。');
-            const parsed: unknown = parseYaml(match[1]);
-            if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('属性需为 YAML 键值字段。');
-            properties = (parsed || {}) as Record<string, unknown>;
-        } catch (error) { yamlError = error instanceof Error ? error.message : String(error); }
+        let yamlError = propValidation.valid ? '' : propValidation.message;
+        if (!yamlError) {
+            try {
+                if (!match) throw new Error('属性模板需以 --- 开始并以 --- 结束。');
+                const parsed: unknown = parseYaml(match[1]);
+                if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('属性需为 YAML 键值字段。');
+                properties = (parsed || {}) as Record<string, unknown>;
+            } catch (error) { yamlError = error instanceof Error ? error.message : String(error); }
+        }
         if (yamlError) {
             this.el(this.preview, 'p', `属性 YAML 无效：${yamlError}`, 'clip2md-template-error').setAttribute('role', 'alert');
-            this.button(this.preview, '定位到属性模板', () => this.focusEditor(this.state.target === 'daily' ? 'dailyMergeFrontmatterTemplate' : 'frontmatterTemplate'));
+            this.button(this.preview, '定位到属性模板', () => this.focusEditor(propKey));
+        } else if (propValidation.warning) {
+            this.el(this.preview, 'p', `提示：${propValidation.warning}`, 'clip2md-template-warning');
         }
         if (this.state.source) {
             this.el(this.el(this.preview, 'pre'), 'code', markdown);
@@ -273,14 +525,14 @@ export class NoteContentSettings {
             this.el(table, 'dd', typeof value === 'string' ? value : JSON.stringify(value));
         }
         const body = markdown.slice(match![0].length);
-        const target = this.preview.createDiv({ cls: 'markdown-rendered clip2md-note-body' });
+        const targetEl = this.preview.createDiv({ cls: 'markdown-rendered clip2md-note-body' });
         // Render off-screen; only the latest completed preview is attached.
-        target.remove();
+        targetEl.remove();
         const component = new Component();
         component.load();
         this.renderer = component;
-        void MarkdownRenderer.render(this.plugin.app, body, target, '', component).then(() => {
-            if (!this.disposed && revision === this.revision) this.preview.appendChild(target);
+        void MarkdownRenderer.render(this.plugin.app, body, targetEl, '', component).then(() => {
+            if (!this.disposed && revision === this.revision) this.preview.appendChild(targetEl);
         }).catch(() => {
             if (!this.disposed && revision === this.revision) this.el(this.preview, 'p', '笔记效果加载失败，请切换 Markdown 源码查看。');
         });

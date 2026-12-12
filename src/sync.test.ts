@@ -1,8 +1,8 @@
 import { parse } from 'yaml';
 import { webcrypto } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { TFile } from 'obsidian';
-import { isInvalidApiKeyError, SyncRequestError, SyncService, validateMarkdownBodyTemplate, type SyncTask } from './sync';
+import { TFile, TFolder } from 'obsidian';
+import { isInvalidApiKeyError, SyncRequestError, SyncService, validateFrontmatterTemplate, validateMarkdownBodyTemplate, validateRenderedFrontmatter, type SyncTask } from './sync';
 import { DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, DEFAULT_FRONTMATTER_TEMPLATE, NEW_DEFAULT_FRONTMATTER_TEMPLATE, NEW_DEFAULT_FILENAME_TEMPLATE, type BijiSyncSettings } from './settings';
 import { buildSyncAck } from './sync-ack';
 import { verifySavedSyncProof } from './saved-sync-proof';
@@ -85,12 +85,18 @@ const pngBytes = () => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0,
 
 class FakeVault {
     private files = new Map<string, string | ArrayBuffer>();
+    private folders = new Set<string>();
 
     private file(path: string): TFile {
         return Object.assign(new TFile(), { path });
     }
 
+    private folder(path: string): TFolder {
+        return Object.assign(new TFolder(), { path });
+    }
+
     getAbstractFileByPath(path: string) {
+        if (this.folders.has(path)) return this.folder(path);
         return this.files.has(path) ? this.file(path) : null;
     }
 
@@ -99,6 +105,7 @@ class FakeVault {
     }
 
     async createFolder(path: string) {
+        this.folders.add(path);
         this.files.set(path, '');
     }
 
@@ -1563,5 +1570,572 @@ describe('SyncService', () => {
         expect(content).not.toContain('<img');
         expect(result.unlocalizedImages).toBe(true);
         expect(requestUrlMock).not.toHaveBeenCalled();
+    });
+
+    it('escapes backslashes, quotes, and newlines in {{title}} and {{source}} frontmatter variables', async () => {
+        const service = new SyncService(makeSettings({
+            imageMode: 'disabled',
+            frontmatterTemplate: '---\ntitle: "{{title}}"\nsource: "{{source}}"\ntags: {{tags}}\ntask_id: {{task_id}}\n---',
+        }));
+        const vault = new FakeVault();
+        const task = makeTask({
+            title: 'C:\\Users\\demo "quoted" \\"edge\\"\nsecond line',
+            content_source: 'custom\\source "v1"\nline2',
+            tags: [{ id: 1, name: 'Obsidian', source: 'USER', upstream_type: 'manual' }],
+        });
+
+        const result = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        const written = String(vault.content(result.filepath!));
+        const frontmatterMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(written);
+        expect(frontmatterMatch).not.toBeNull();
+        expect(parse(frontmatterMatch![1])).toMatchObject({
+            title: 'C:\\Users\\demo "quoted" \\"edge\\"\nsecond line',
+            source: 'custom\\source "v1"\nline2',
+            tags: ['Obsidian'],
+            task_id: task.id,
+        });
+    });
+
+    it('validates single and daily frontmatter templates strictly and warns on unquoted free-text fields', () => {
+        expect(validateFrontmatterTemplate('', 'single')).toEqual({ valid: true, message: '' });
+        expect(validateFrontmatterTemplate(NEW_DEFAULT_FRONTMATTER_TEMPLATE, 'single')).toEqual({ valid: true, message: '' });
+        expect(validateFrontmatterTemplate(DEFAULT_FRONTMATTER_TEMPLATE, 'single')).toEqual({ valid: true, message: '' });
+        expect(validateFrontmatterTemplate(DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, 'daily')).toEqual({ valid: true, message: '' });
+        expect(validateFrontmatterTemplate('---\ntitle: "{{note_title}}"\ndate: {{source_date}}\nurl: {{url}}\ntags: {{tags}}\n---', 'single')).toEqual({ valid: true, message: '' });
+        expect(validateFrontmatterTemplate('---\ntitle: "{{note_title}}"\n作者: {{local_author}}\n本地素材: {{local_assets}}\n---', 'single')).toEqual({ valid: true, message: '' });
+
+        // Regression for real user issue: variable accidentally appended right after closing `---`.
+        const trailingTags = `${NEW_DEFAULT_FRONTMATTER_TEMPLATE}{{tags}}`;
+        expect(validateFrontmatterTemplate(trailingTags, 'single')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('单独一行的 ---'),
+        });
+        expect(validateFrontmatterTemplate('---\ntitle: "{{note_title}}"\n---\nextra\n---', 'single')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('不能包含单独一行的 ---'),
+        });
+        expect(validateFrontmatterTemplate('---\ntitle: "{{note_title}}"\ntags: "{{tags}}"\n---', 'single')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('数组变量'),
+        });
+        expect(validateFrontmatterTemplate('---\ntitle: "a"\ntitle: "b"\n---', 'single')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('重复的字段名'),
+        });
+        expect(validateFrontmatterTemplate('---\n标题："a"\n---', 'single')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('YAML 键值对'),
+        });
+        expect(validateFrontmatterTemplate('---\ntitle: "a"\nclip2md_local_author: "x"\n---', 'single')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('clip2md_local_author'),
+        });
+        expect(validateFrontmatterTemplate(`${DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE}{{tags}}`, 'daily')).toMatchObject({
+            valid: false,
+            message: expect.stringContaining('单独一行的 ---'),
+        });
+
+        // Non-blocking warning for unquoted free-text title or single-quoted array tags.
+        expect(validateFrontmatterTemplate('---\ntitle: {{note_title}}\ntags: {{tags}}\n---', 'single')).toMatchObject({
+            valid: true,
+            warning: expect.stringContaining('双引号'),
+        });
+        expect(validateFrontmatterTemplate('---\ntitle: "{{note_title}}"\ntags: \'{{tags}}\'\n---', 'single')).toMatchObject({
+            valid: true,
+            warning: expect.stringContaining('单引号'),
+        });
+        expect(validateRenderedFrontmatter('---\ntitle: "ok"\n---["Obsidian"]', 'single')).toMatchObject({ valid: false });
+    });
+
+    it('refuses to create a new single or daily note when rendered frontmatter YAML is invalid', async () => {
+        const brokenSingle = new SyncService(makeSettings({
+            imageMode: 'disabled',
+            frontmatterTemplate: `${NEW_DEFAULT_FRONTMATTER_TEMPLATE}{{tags}}`,
+        }));
+        const vault = new FakeVault();
+        await expect(
+            brokenSingle.renderToVault(vault as never, makeTask({ id: 43122, tags: [{ id: 1, name: 'Obsidian', source: 'USER', upstream_type: 'manual' }] }), 'Clippings', '{{content}}'),
+        ).rejects.toThrow('单独一行的 ---');
+        expect(vault.paths()).toEqual([]);
+
+        const fragileUnquoted = new SyncService(makeSettings({
+            imageMode: 'disabled',
+            frontmatterTemplate: '---\ntitle: {{note_title}}\n---',
+        }));
+        const vault2 = new FakeVault();
+        await expect(
+            fragileUnquoted.renderToVault(vault2 as never, makeTask({ id: 43123, display_title: 'Obsidian: 完整流程' }), 'Clippings', '{{content}}'),
+        ).rejects.toThrow('YAML 语法无效');
+        expect(vault2.paths()).toEqual([]);
+
+        const brokenDaily = new SyncService(makeSettings({
+            imageMode: 'disabled',
+            mergeMode: 'daily',
+            dailyMergeFrontmatterTemplate: `${DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE}{{tags}}`,
+        }));
+        const vault3 = new FakeVault();
+        await expect(
+            brokenDaily.renderToVault(vault3 as never, makeTask({ id: 43124, content_source: 'wechat' }), 'Clippings', '{{content}}'),
+        ).rejects.toThrow('单独一行的 ---');
+        expect(vault3.paths()).toEqual([]);
+    });
+
+    it('preserves local single-note edits on cloud title update and backs up before authorized replacement', async () => {
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5101,
+            title: '原始标题',
+            note_markdown_content: '## 智能笔记\n\n初始内容',
+            source_markdown_content: '# 原文\n\n原始正文',
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        expect(first.filepath).toBe('Clippings/原始标题.md');
+        const originalText = String(vault.content(first.filepath!));
+        const editedText = `${originalText.replace('初始内容', '初始内容\n\n手写摘要：重点结论')}\n\n## 我的批注\n\n手写批注内容`;
+        await vault.modify(vault.getFileByPath(first.filepath!)!, editedText);
+
+        // Cloud only updates the title; local summary & annotations must NOT be silently overwritten or renamed.
+        const cloudUpdated = { ...task, title: '云端修改后的标题' };
+        const blocked = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(blocked.skipped).toBe(true);
+        expect(blocked.localEditConflict).toBe(true);
+        expect(blocked.filepath).toBe('Clippings/原始标题.md');
+        expect(vault.content('Clippings/原始标题.md')).toBe(editedText);
+        expect(vault.content('Clippings/云端修改后的标题.md')).toBeUndefined();
+        expect(service.localEditConflict(5101)).toMatchObject({
+            taskId: 5101,
+            filepath: 'Clippings/原始标题.md',
+            before: editedText,
+            mode: 'single',
+        });
+
+        // After explicit confirmation, the original edited file is backed up and the cloud update is applied.
+        service.authorizeNoteReplacement(5101, editedText);
+        const applied = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(applied.filepath).toBe('Clippings/云端修改后的标题.md');
+        expect(String(vault.content(applied.filepath!))).toContain('title: "云端修改后的标题"');
+        const backupPaths = vault.paths().filter(p => p.startsWith('.clip2md-note-backups/5101-'));
+        expect(backupPaths).toHaveLength(1);
+        expect(vault.content(backupPaths[0])).toBe(editedText);
+    });
+
+    it('preserves local daily-merge block edits on cloud title update and backs up before authorized replacement', async () => {
+        const settings = makeSettings({
+            mergeMode: 'daily',
+            imageMode: 'disabled',
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5102,
+            title: '按日原标题',
+            note_markdown_content: '初始按日内容',
+            source_markdown_content: null,
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        const filepath = first.filepath!;
+        const initialDaily = String(vault.content(filepath));
+        const editedDaily = initialDaily.replace('初始按日内容', '初始按日内容\n\n用户在按日块内的批注');
+        await vault.modify(vault.getFileByPath(filepath)!, editedDaily);
+
+        const cloudUpdated = { ...task, title: '按日新标题' };
+        const blocked = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(blocked.skipped).toBe(true);
+        expect(blocked.localEditConflict).toBe(true);
+        expect(vault.content(filepath)).toBe(editedDaily);
+        const conflict = service.localEditConflict(5102);
+        expect(conflict).toBeDefined();
+        expect(conflict!.mode).toBe('daily');
+        expect(conflict!.before).toContain('用户在按日块内的批注');
+
+        service.authorizeNoteReplacement(5102, conflict!.before);
+        const applied = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(String(vault.content(filepath))).toContain('## 按日新标题');
+        const backupPaths = vault.paths().filter(p => p.startsWith('.clip2md-note-backups/5102-'));
+        expect(backupPaths).toHaveLength(1);
+        expect(vault.content(backupPaths[0])).toBe(editedDaily);
+    });
+
+    it('allows cloud updates after local clip2md_local_* property edits without false conflicts', async () => {
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        const task = makeTask({ id: 5103, title: '属性测试', note_markdown_content: '正文一' });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        const withLocalProp = String(vault.content(first.filepath!)).replace('---\n\n', 'clip2md_local_author: 本地作者\n---\n\n');
+        await vault.modify(vault.getFileByPath(first.filepath!)!, withLocalProp);
+
+        const updated = await service.renderToVault(vault as never, { ...task, note_markdown_content: '正文二' }, 'Clippings', '{{content}}');
+        expect(updated.skipped).toBe(false);
+        expect(updated.localEditConflict).toBeUndefined();
+        const finalContent = String(vault.content(updated.filepath!));
+        expect(finalContent).toContain('正文二');
+        expect(finalContent).toContain('clip2md_local_author: 本地作者');
+    });
+
+    it('preserves both files and enters conflict handling when rename encounters a same-task duplicate with different body', async () => {
+        const trashed: string[] = [];
+        const fileManager = {
+            trashFile: async (file: { path: string }) => {
+                trashed.push(file.path);
+                vault.remove(file.path);
+            },
+        };
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings, fileManager as never);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5104,
+            title: '原稿标题',
+            note_markdown_content: '## 智能笔记\n\n初始正文',
+            source_markdown_content: null,
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        expect(first.filepath).toBe('Clippings/原稿标题.md');
+        const originalText = String(vault.content(first.filepath!));
+
+        // Target path already holds an older unedited copy for the same task, while the original mapped file has handwritten notes.
+        await vault.create('Clippings/云端新标题.md', originalText);
+        const editedOriginal = `${originalText}\n\n## 我的批注\n\n绝对不能被移入回收站的手写笔记`;
+        await vault.modify(vault.getFileByPath('Clippings/原稿标题.md')!, editedOriginal);
+
+        const cloudRenamed = { ...task, title: '云端新标题' };
+        const blocked = await service.renderToVault(vault as never, cloudRenamed, 'Clippings', '{{content}}');
+        expect(blocked.skipped).toBe(true);
+        expect(blocked.localEditConflict).toBe(true);
+        expect(trashed).toEqual([]);
+        expect(vault.content('Clippings/原稿标题.md')).toBe(editedOriginal);
+        expect(vault.content('Clippings/云端新标题.md')).toBe(originalText);
+        const conflict = service.localEditConflict(5104);
+        expect(conflict).toBeDefined();
+        expect(conflict!.before).toContain('绝对不能被移入回收站的手写笔记');
+
+        // Explicit user confirmation backs up BOTH files, applies the cloud update to target,
+        // and preserves the old copy on disk (never trashing it during merge).
+        service.authorizeNoteReplacement(5104, conflict!.before, conflict!.proposed);
+        const applied = await service.renderToVault(vault as never, cloudRenamed, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(applied.filepath).toBe('Clippings/云端新标题.md');
+        expect(trashed).toEqual([]);
+        expect(vault.content('Clippings/原稿标题.md')).toBe(editedOriginal);
+        expect(String(vault.content('Clippings/云端新标题.md'))).toContain('title: "云端新标题"');
+        const backupPaths = vault.paths().filter(p => p.startsWith('.clip2md-note-backups/5104-'));
+        expect(backupPaths).toHaveLength(2);
+        const backupContents = backupPaths.map(p => vault.content(p));
+        expect(backupContents).toContain(editedOriginal);
+        expect(backupContents).toContain(originalText);
+    });
+
+    it('keeps original file, task mapping, and re-confirmable conflict when original is edited mid-merge', async () => {
+        const trashed: string[] = [];
+        const fileManager = {
+            trashFile: async (file: { path: string }) => {
+                trashed.push(file.path);
+                vault.remove(file.path);
+            },
+        };
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings, fileManager as never);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5106,
+            title: '合并原稿',
+            note_markdown_content: '## 智能笔记\n\n初始正文',
+            source_markdown_content: null,
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        const originalText = String(vault.content(first.filepath!));
+        await vault.create('Clippings/合并新标题.md', originalText);
+        const editedOnce = `${originalText}\n\n## 第一轮批注`;
+        await vault.modify(vault.getFileByPath('Clippings/合并原稿.md')!, editedOnce);
+
+        const cloudRenamed = { ...task, title: '合并新标题' };
+        const firstConflict = await service.renderToVault(vault as never, cloudRenamed, 'Clippings', '{{content}}');
+        expect(firstConflict.localEditConflict).toBe(true);
+        const conflict = service.localEditConflict(5106)!;
+
+        // While target file is being updated during explicit merge, user writes a brand-new annotation in original.
+        const origProcess = vault.process.bind(vault);
+        const editedMidMerge = `${editedOnce}\n\n## 合并中途新增的关键批注`;
+        vault.process = async (file, fn) => {
+            const res = await origProcess(file, fn);
+            if (file.path === 'Clippings/合并新标题.md') {
+                await vault.modify(vault.getFileByPath('Clippings/合并原稿.md')!, editedMidMerge);
+            }
+            return res;
+        };
+
+        service.authorizeNoteReplacement(5106, conflict.before, conflict.proposed);
+        const mergeResult = await service.renderToVault(vault as never, cloudRenamed, 'Clippings', '{{content}}');
+        expect(mergeResult.skipped).toBe(true);
+        expect(mergeResult.localEditConflict).toBe(true);
+        expect(trashed).toEqual([]);
+        expect(vault.content('Clippings/合并原稿.md')).toBe(editedMidMerge);
+        // Task mapping must remain on the original path and conflict must remain populated for re-confirmation.
+        expect(service.getTaskFileMap()[5106]).toBe('Clippings/合并原稿.md');
+        const refreshedConflict = service.localEditConflict(5106);
+        expect(refreshedConflict).toBeDefined();
+        expect(refreshedConflict!.before).toContain('合并中途新增的关键批注');
+        const backupContents = vault.paths()
+            .filter(p => p.startsWith('.clip2md-note-backups/5106-'))
+            .map(p => vault.content(p));
+        expect(backupContents).toContain(editedMidMerge);
+    });
+
+    it('updates taskFileMap immediately after rename so a mid-write conflict keeps syncing under preventReimportAfterLocalRemoval', async () => {
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+            preventReimportAfterLocalRemoval: true,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5107,
+            title: '旧标题',
+            note_markdown_content: '## 智能笔记\n\n初始正文',
+            source_markdown_content: null,
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        expect(first.filepath).toBe('Clippings/旧标题.md');
+
+        // Simulate user editing the note right AFTER rename succeeds, right BEFORE vault.process writes the updated body.
+        const origRename = vault.rename.bind(vault);
+        let injectedConcurrentEdit = false;
+        vault.rename = async (file, newPath) => {
+            await origRename(file, newPath);
+            if (!injectedConcurrentEdit && newPath === 'Clippings/新标题.md') {
+                injectedConcurrentEdit = true;
+                const renamedText = String(vault.content(newPath));
+                await vault.modify(
+                    vault.getFileByPath(newPath)!,
+                    `${renamedText}\n\n## 改名后并发写入的批注`,
+                );
+            }
+        };
+
+        const renamedTask = { ...task, title: '新标题', note_markdown_content: '## 智能笔记\n\n云端新正文' };
+        const conflictRun = await service.renderToVault(vault as never, renamedTask, 'Clippings', '{{content}}');
+        expect(conflictRun.skipped).toBe(true);
+        expect(conflictRun.localEditConflict).toBe(true);
+        expect(conflictRun.filepath).toBe('Clippings/新标题.md');
+        expect(service.getTaskFileMap()[5107]).toBe('Clippings/新标题.md');
+        expect(service.getPendingTaskIds()).toContain(5107);
+        const conflict = service.localEditConflict(5107);
+        expect(conflict).toBeDefined();
+        expect(conflict!.filepath).toBe('Clippings/新标题.md');
+        expect(conflict!.before).toContain('改名后并发写入的批注');
+
+        // Next sync under preventReimportAfterLocalRemoval must NOT mistake the plugin's own rename for local deletion.
+        const secondRun = await service.renderToVault(vault as never, renamedTask, 'Clippings', '{{content}}');
+        expect(secondRun.ignoredLocally).toBeUndefined();
+        expect(secondRun.localEditConflict).toBe(true);
+        expect(service.getIgnoredTaskIds()).not.toContain(5107);
+
+        // User approves replacing with cloud update after inspecting the conflict -> succeeds cleanly at the renamed path.
+        service.authorizeNoteReplacement(5107, conflict!.before, conflict!.proposed);
+        const resolved = await service.renderToVault(vault as never, renamedTask, 'Clippings', '{{content}}');
+        expect(resolved.skipped).toBe(false);
+        expect(resolved.filepath).toBe('Clippings/新标题.md');
+        expect(String(vault.content('Clippings/新标题.md'))).toContain('云端新正文');
+    });
+
+    it('backs up and replaces a note with broken YAML frontmatter after user authorizes the previewed cloud update', async () => {
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5108,
+            title: 'YAML损坏测试',
+            note_markdown_content: '## 智能笔记\n\n初始正文',
+            source_markdown_content: null,
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        const brokenNote = '---\ntitle: [unclosed\n---\n\n本地损坏 YAML 笔记正文\n<!-- biji-task-id:5108 -->';
+        await vault.modify(vault.getFileByPath(first.filepath!)!, brokenNote);
+
+        const cloudUpdated = { ...task, note_markdown_content: '## 智能笔记\n\n云端修复正文' };
+        const blocked = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(blocked.skipped).toBe(true);
+        expect(blocked.localEditConflict).toBe(true);
+        expect(blocked.reason).toContain('YAML');
+        expect(vault.content(first.filepath!)).toBe(brokenNote);
+
+        const conflict = service.localEditConflict(5108)!;
+        expect(conflict.before).toBe(brokenNote);
+        expect(conflict.proposed).toContain('云端修复正文');
+
+        // Approving backup-and-replace must NOT loop on YAML parse failure; it backs up the broken file and applies cloud update.
+        service.authorizeNoteReplacement(5108, conflict.before, conflict.proposed);
+        const applied = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(applied.localEditConflict).toBeUndefined();
+        expect(String(vault.content(first.filepath!))).toContain('云端修复正文');
+        const backups = vault.paths()
+            .filter(p => p.startsWith('.clip2md-note-backups/5108-'))
+            .map(p => vault.content(p));
+        expect(backups).toContain(brokenNote);
+    });
+
+    it('never overwrites locally modified image attachments when note body hits a local-edit conflict', async () => {
+        const remotePng = pngBytes();
+        const editedPng = new Uint8Array([...new Uint8Array(pngBytes()), 0x41, 0x42, 0x43]).buffer;
+        const assetUrl = '/api/v1/assets/5109?signature=sig1';
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+            arrayBuffer: remotePng,
+        });
+
+        const settings = makeSettings({
+            imageMode: 'local',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5109,
+            title: '图片冲突保护',
+            note_markdown_content: `## 智能笔记\n\n![插图](${assetUrl})`,
+            source_markdown_content: null,
+            assets: [{ id: 5109, url: assetUrl, status: 'READY' }],
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        expect(first.skipped).toBe(false);
+        const firstNote = String(vault.content(first.filepath!));
+        const originalImagePath = vault.paths().find(p => p.endsWith('.png'))!;
+        expect(originalImagePath).toBeDefined();
+
+        // User edits BOTH the note body AND annotates/replaces the local image attachment.
+        const editedNote = `${firstNote}\n\n## 我的批注\n\n保留我的图片和批注`;
+        await vault.modify(vault.getFileByPath(first.filepath!)!, editedNote);
+        await vault.modifyBinary(vault.getFileByPath(originalImagePath)!, editedPng);
+
+        const cloudUpdated = {
+            ...task,
+            title: '图片冲突保护',
+            note_markdown_content: `## 智能笔记\n\n云端新正文\n\n![插图](${assetUrl})`,
+        };
+        const conflictResult = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(conflictResult.skipped).toBe(true);
+        expect(conflictResult.localEditConflict).toBe(true);
+        // Both local note AND locally edited image at originalImagePath MUST remain completely intact!
+        expect(vault.content(first.filepath!)).toBe(editedNote);
+        expect(new Uint8Array(vault.content(originalImagePath) as ArrayBuffer)).toEqual(new Uint8Array(editedPng));
+
+        const pngPaths = vault.paths().filter(p => p.endsWith('.png'));
+        expect(pngPaths.length).toBe(2);
+        const siblingPath = pngPaths.find(p => p !== originalImagePath)!;
+        expect(new Uint8Array(vault.content(siblingPath) as ArrayBuffer)).toEqual(new Uint8Array(remotePng));
+
+        // When user authorizes cloud update, note switches reference to the sibling path while edited original stays untouched.
+        const conflict = service.localEditConflict(5109)!;
+        service.authorizeNoteReplacement(5109, conflict.before, conflict.proposed);
+        const applied = await service.renderToVault(vault as never, cloudUpdated, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(String(vault.content(first.filepath!))).toContain(siblingPath.split('/').pop()!);
+        expect(new Uint8Array(vault.content(originalImagePath) as ArrayBuffer)).toEqual(new Uint8Array(editedPng));
+    });
+
+    it('preserves old duplicate copy during automatic sync even if edited mid-write, and binds authorization to previewed cloud version', async () => {
+        const trashed: string[] = [];
+        const fileManager = {
+            trashFile: async (file: { path: string }) => {
+                trashed.push(file.path);
+                vault.remove(file.path);
+            },
+        };
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings, fileManager as never);
+        const vault = new FakeVault();
+        const task = makeTask({
+            id: 5105,
+            title: '并发原稿',
+            note_markdown_content: '## 智能笔记\n\n初始正文',
+            source_markdown_content: null,
+        });
+
+        const first = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        const originalText = String(vault.content(first.filepath!));
+        // Create an identical target copy for the same task.
+        await vault.create('Clippings/并发新标题.md', originalText);
+
+        // Simulate user editing the old mapped file WHILE target file is being processed.
+        const origProcess = vault.process.bind(vault);
+        const freshAnnotation = `${originalText}\n\n## 刚写入的新批注`;
+        vault.process = async (file, fn) => {
+            const res = await origProcess(file, fn);
+            if (file.path === 'Clippings/并发新标题.md') {
+                await vault.modify(vault.getFileByPath('Clippings/并发原稿.md')!, freshAnnotation);
+            }
+            return res;
+        };
+
+        const renamed = await service.renderToVault(vault as never, { ...task, title: '并发新标题' }, 'Clippings', '{{content}}');
+        expect(renamed.skipped).toBe(false);
+        expect(trashed).toEqual([]);
+        expect(vault.content('Clippings/并发原稿.md')).toBe(freshAnnotation);
+
+        // Now verify preview-bound cloud authorization: editing local note triggers conflict, and if cloud changes again
+        // after preview, the stale authorization MUST be rejected instead of silently applying an unpreviewed version.
+        const targetEdited = `${String(vault.content('Clippings/并发新标题.md'))}\n\n本地手写`;
+        await vault.modify(vault.getFileByPath('Clippings/并发新标题.md')!, targetEdited);
+        const conflictResult = await service.renderToVault(
+            vault as never,
+            { ...task, title: '并发新标题', note_markdown_content: '## 智能笔记\n\n云端版本 V2' },
+            'Clippings',
+            '{{content}}',
+        );
+        expect(conflictResult.localEditConflict).toBe(true);
+        const conflict = service.localEditConflict(5105)!;
+        service.authorizeNoteReplacement(5105, conflict.before, conflict.proposed);
+
+        const staleCloudAttempt = await service.renderToVault(
+            vault as never,
+            { ...task, title: '并发新标题', note_markdown_content: '## 智能笔记\n\n云端版本 V3（未预览）' },
+            'Clippings',
+            '{{content}}',
+        );
+        expect(staleCloudAttempt.skipped).toBe(true);
+        expect(staleCloudAttempt.localEditConflict).toBe(true);
+        expect(vault.content('Clippings/并发新标题.md')).toBe(targetEdited);
+        expect(service.localEditConflict(5105)?.proposed).toContain('云端版本 V3（未预览）');
     });
 });

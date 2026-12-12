@@ -1,3 +1,4 @@
+import { LOCAL_FIELDS } from './companion-protocol';
 import { slot, identifyLocalAI, updateLocalAI, localSourceChanged, LocalAIConflict } from './local-ai-document';
 import { desktopTokens, LOCAL_VARIABLES, renderLocalToken, renderLocalMedia, renderLocalTranscript, preserveLocalTemplateValues } from './desktop-variables';
 import { parseDocument, isMap, isScalar } from 'yaml';
@@ -9,7 +10,7 @@ import { renderLocalPropertyValues, sourcePropertyKeys } from './property-templa
 import { sourceImageRequest } from './image-sources';
 import { safeArchiveSegment } from './subscription-archive';
 import { archiveConfig, resolvedArchiveConfig, bloggerName, isSubscriptionContext, type SubscriptionContext } from './subscriptions';
-import { documentMetadata, managedRegion, region, verifiedRegion, withMetadata, stripFrontmatter, SubscriptionConflict, backupSubscription } from './subscription-document';
+import { documentMetadata, managedRegion, region, verifiedRegion, withMetadata, stripFrontmatter, SubscriptionConflict, backupNote, backupSubscription } from './subscription-document';
 import { FileManager, requestUrl, TFile, Vault } from 'obsidian';
 import { BijiSyncSettings, DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, SyncContentMode } from './settings';
 import { CLIP2MD_API_BASE_URL, CLIP2MD_MEDIA_CDN_BASE_URL } from './config';
@@ -35,6 +36,8 @@ export {
     parseTagFilterPrefixes,
     tagMatchesPrefix,
 };
+
+class ConcurrentNoteEditError extends Error {}
 
 export interface SyncAckScope {
     version: 2;
@@ -99,9 +102,25 @@ interface TaskFileMapping {
     [taskId: number]: string;
 }
 
+export interface NoteContentProof {
+    filepath: string;
+    contentHash: string;
+}
+
+export type NoteContentProofMap = Record<number, NoteContentProof>;
+
+export interface LocalEditConflict {
+    taskId: number;
+    filepath: string;
+    before: string;
+    proposed: string;
+    mode: 'single' | 'daily';
+}
+
 export interface SyncResult {
     desktopConflict?: boolean;
     subscriptionConflict?: boolean;
+    localEditConflict?: boolean;
     filepath: string | null;
     skipped: boolean;
     reason?: string;
@@ -129,10 +148,180 @@ interface DailyTaskMetadata {
     tags?: string[];
 }
 
+export interface FrontmatterValidationResult {
+    valid: boolean;
+    message: string;
+    warning?: string;
+}
+
+const RESERVED_LOCAL_PROPERTY_KEYS = new Set<string>(LOCAL_FIELDS.map(field => `clip2md_local_${field}`));
+const STRICT_FRONTMATTER_BLOCK = /^\uFEFF?---\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n)*$/;
+const QUOTED_ARRAY_TOKEN_PATTERN = /["'][^"'\r\n]*\{\{(tags|ai_entities|task_ids)\}\}[^"'\r\n]*["']/;
+
 export function validateMarkdownBodyTemplate(template: string): { valid: boolean; message: string } {
     if (!template.trim()) return { valid: false, message: 'Markdown 模板不能为空。' };
     if (/^\uFEFF?\s*---[ \t]*(?:\r?\n|$)/.test(template)) {
         return { valid: false, message: 'Markdown 模板不能包含开头的 frontmatter；请将 YAML 移到前置元数据模板后再同步。' };
+    }
+    return { valid: true, message: '' };
+}
+
+export function validateRenderedFrontmatter(
+    rendered: string,
+    kind: 'single' | 'daily' = 'single',
+    sourceTemplate?: string,
+): { valid: boolean; message: string } {
+    const label = kind === 'daily' ? '合并文件属性' : '笔记属性';
+    const match = STRICT_FRONTMATTER_BLOCK.exec(rendered);
+    if (!match) {
+        return {
+            valid: false,
+            message: `${label}需以单独一行的 --- 开始，并以单独一行的 --- 结束（闭合 --- 后不能附加变量或正文）。`,
+        };
+    }
+    const yamlBody = match[1] ?? '';
+    if (/^---[ \t]*$/m.test(yamlBody)) {
+        return {
+            valid: false,
+            message: `${label}中间不能包含单独一行的 --- 分隔线，请只保留开头和结尾的 ---。`,
+        };
+    }
+    const doc = parseDocument(yamlBody, {
+        keepSourceTokens: true,
+        uniqueKeys: true,
+    });
+    if (doc.errors.length > 0) {
+        if (sourceTemplate && QUOTED_ARRAY_TOKEN_PATTERN.test(sourceTemplate)) {
+            return {
+                valid: false,
+                message: `${label}中的数组变量（{{tags}}、{{ai_entities}}、{{task_ids}}）不要加引号，请改为例如 tags: {{tags}}。`,
+            };
+        }
+        const firstLine = doc.errors[0].message.split('\n')[0];
+        if (/Map keys must be unique/i.test(firstLine)) {
+            return { valid: false, message: `${label}存在重复的字段名，请删除重复键。` };
+        }
+        return { valid: false, message: `${label} YAML 语法无效：${firstLine}` };
+    }
+    if (doc.contents && !isMap(doc.contents)) {
+        return {
+            valid: false,
+            message: `${label}需为有效的 YAML 键值对（例如 title: "{{note_title}}"），请检查英文冒号与空格格式。`,
+        };
+    }
+    if (isMap(doc.contents)) {
+        for (const pair of doc.contents.items) {
+            const key = isScalar(pair.key) ? String(pair.key.value) : '';
+            if (RESERVED_LOCAL_PROPERTY_KEYS.has(key)) {
+                return {
+                    valid: false,
+                    message: `${label}不能写入保留的 ${key} 本地属性。`,
+                };
+            }
+        }
+    }
+    return { valid: true, message: '' };
+}
+
+export function validateFrontmatterTemplate(
+    template: string,
+    kind: 'single' | 'daily' = 'single',
+    settingsOverride: Partial<BijiSyncSettings> = {},
+): FrontmatterValidationResult {
+    if (!template.trim()) {
+        return { valid: true, message: '' };
+    }
+    const label = kind === 'daily' ? '合并文件属性' : '笔记属性';
+    const rawMatch = STRICT_FRONTMATTER_BLOCK.exec(template);
+    if (!rawMatch) {
+        return {
+            valid: false,
+            message: `${label}需以单独一行的 --- 开始，并以单独一行的 --- 结束（闭合 --- 后不能附加变量或正文）。`,
+        };
+    }
+    if (/^---[ \t]*$/m.test(rawMatch[1] ?? '')) {
+        return {
+            valid: false,
+            message: `${label}中间不能包含单独一行的 --- 分隔线，请只保留开头和结尾的 ---。`,
+        };
+    }
+    const previewSettings: BijiSyncSettings = {
+        apiKey: '',
+        installationId: '',
+        settingsSchemaVersion: 3,
+        syncInterval: 60,
+        syncOnStart: false,
+        preventReimportAfterLocalRemoval: false,
+        targetFolder: 'Clip2MD',
+        filenameTemplate: '{{created_date}}-{{note_title}}',
+        filenameDateFormat: settingsOverride.filenameDateFormat || 'yyyy-MM-dd',
+        titleMode: settingsOverride.titleMode || 'website',
+        customTitleTemplate: settingsOverride.customTitleTemplate || '',
+        template: '{{content}}',
+        frontmatterTemplate: kind === 'single' ? template : '',
+        dailyMergeFrontmatterTemplate: kind === 'daily' ? template : DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE,
+        syncContentMode: 'full',
+        syncContentOrder: 'note-first',
+        imageMode: 'local',
+        imageFolder: '',
+        mergeMode: kind === 'daily' ? 'daily' : 'none',
+    };
+    const validator = new SyncService(previewSettings);
+    const baseTask: SyncTask = {
+        ...validator.createPreviewTask(),
+        ai_entities: ['Obsidian', 'Clip2MD'],
+        ai_one_liner: '示例一句话总结',
+        ai_folder: '知识管理',
+    };
+    let rendered: string;
+    try {
+        rendered = validator.renderFrontmatterForValidation(baseTask, kind);
+    } catch (error) {
+        return {
+            valid: false,
+            message: error instanceof Error ? error.message : `${label} YAML 无效。`,
+        };
+    }
+    const check = validateRenderedFrontmatter(rendered, kind, template);
+    if (!check.valid) return check;
+    if (/'[^'\r\n]*\{\{(tags|ai_entities|task_ids)\}\}[^'\r\n]*'/.test(template)) {
+        return {
+            valid: true,
+            message: '',
+            warning: `${label}中的数组变量（{{tags}}、{{ai_entities}}、{{task_ids}}）建议不要加单引号，直接写为例如 tags: {{tags}}，否则 Obsidian 会将其识别为纯文本而非标签列表。`,
+        };
+    }
+
+    const probeText = `示例标题: 含冒号与 "引号" '单引号' \\反斜杠`;
+    const probeTask: SyncTask = kind === 'daily'
+        ? { ...baseTask, content_source: '示例来源: "测试"', title: probeText, display_title: probeText }
+        : {
+            ...baseTask,
+            title: probeText,
+            display_title: probeText,
+            source_title: probeText,
+            summary: probeText,
+            ai_one_liner: probeText,
+            ai_folder: '知识管理: 分类',
+        };
+    try {
+        const probeRendered = validator.renderFrontmatterForValidation(probeTask, kind);
+        const probeCheck = validateRenderedFrontmatter(probeRendered, kind, template);
+        if (!probeCheck.valid) {
+            return {
+                valid: true,
+                message: '',
+                warning: kind === 'daily'
+                    ? '检测到文本变量未加双引号（如 title: "{{title}}"）；当标题或来源包含冒号、引号等符号时可能导致 YAML 解析失败，建议加上双引号。'
+                    : '检测到文本变量未加双引号（如 title: "{{note_title}}"）；当文章标题或摘要包含冒号、引号等符号时可能导致 YAML 解析失败，建议加上双引号。',
+            };
+        }
+    } catch {
+        return {
+            valid: true,
+            message: '',
+            warning: '检测到文本变量可能未加双引号；当内容包含冒号、引号等特殊符号时可能导致 YAML 解析失败，建议为文本变量加上双引号。',
+        };
     }
     return { valid: true, message: '' };
 }
@@ -491,6 +680,9 @@ export class SyncService {
     private warnedUnmanagedDailyPaths = new Set<string>();
     private archiveCollisions = new Set<number>();
     private legacyProofs: Record<string, { filepath: string; contentHash: string }> = {};
+    private noteContentProofs: NoteContentProofMap = {};
+    private localEditConflicts = new Map<number, LocalEditConflict>();
+    private noteReplacement = new Map<number, { before: string; proposed?: string }>();
     private desktopCatchupDone = false;
     async refreshLocalRetryTasks(): Promise<void> {
         if(this.desktopCatchupDone || !this.settings.apiKey)return;
@@ -512,6 +704,23 @@ export class SyncService {
     private subscriptionReplacement = new Map<number, string>();
 
     authorizeSubscriptionReplacement(taskId: number, content: string) { this.subscriptionReplacement.set(taskId, content); }
+
+    localEditConflict(taskId: number): LocalEditConflict | undefined { return this.localEditConflicts.get(taskId); }
+    authorizeNoteReplacement(taskId: number, expectedBefore: string, expectedProposed?: string) {
+        this.noteReplacement.set(taskId, { before: expectedBefore, proposed: expectedProposed });
+    }
+    clearLocalEditConflict(taskId: number) {
+        this.localEditConflicts.delete(taskId);
+        this.noteReplacement.delete(taskId);
+    }
+
+    loadNoteContentProofs(proofs: NoteContentProofMap) {
+        this.noteContentProofs = proofs ? { ...proofs } : {};
+    }
+
+    getNoteContentProofs(): NoteContentProofMap {
+        return this.noteContentProofs;
+    }
 
     configureArchive(collisions: number[], proofs: Record<string, { filepath: string; contentHash: string }> = {}) {
         this.archiveCollisions = new Set(collisions);
@@ -754,8 +963,22 @@ export class SyncService {
         return this.renderDailyFrontmatter(block, task);
     }
 
+    renderFrontmatterForValidation(task: SyncTask, kind: 'single' | 'daily'): string {
+        if (kind === 'daily') {
+            const block = this.buildMergeBlock(task.id, this.getNoteTitle(task), '', task);
+            const heading = `# ${this.getSourceLabel(task)} · ${this.formatDateForFilename(task.created_at)}`;
+            return this.renderDailyFrontmatter(`${heading}\n\n${block}`, task);
+        }
+        const title = task.title || this.extractTitle(task.note_markdown_content || task.source_markdown_content || '');
+        return this.generateFrontmatter(task, title);
+    }
+
     validateTemplate(template: string): { valid: boolean; message: string } {
         return validateMarkdownBodyTemplate(template);
+    }
+
+    validateFrontmatterTemplate(template: string, kind: 'single' | 'daily' = 'single'): FrontmatterValidationResult {
+        return validateFrontmatterTemplate(template, kind, this.settings);
     }
 
     validateTargetFolder(folder: string): boolean {
@@ -779,13 +1002,144 @@ export class SyncService {
         return this.runExclusive(() => this.renderToVaultUnlocked(vault, task, folderTemplate, template));
     }
 
-    private async modifyPreservingLocal(vault: Vault, file: TFile, content: string, task?:SyncTask): Promise<void> {
-        const before = await vault.read(file);
-        const next = preserveLocalProperties(before, task ? preserveLocalTemplateValues(before,content,task.id,task.local_values,this.settings.frontmatterTemplate) : content);
+    private async computeSingleNoteHash(content: string): Promise<string> {
+        try {
+            return await sha256(projectProofContent(content, sourcePropertyKeys(this.settings.frontmatterTemplate)));
+        } catch {
+            return await sha256(content);
+        }
+    }
+
+    private async matchesStoredProof(taskId: number, currentContent: string, mode: 'single' | 'daily'): Promise<boolean> {
+        const proofs = [this.noteContentProofs[taskId], this.legacyProofs[taskId]].filter(
+            (proof): proof is NoteContentProof => Boolean(proof && typeof proof.contentHash === 'string' && proof.contentHash),
+        );
+        if (!proofs.length) return false;
+        if (mode === 'daily') {
+            const block = savedTaskContent(currentContent, taskId);
+            if (!block) return false;
+            const blockHash = await sha256(block);
+            return proofs.some(proof => proof.contentHash === blockHash);
+        }
+        const projectedHash = await this.computeSingleNoteHash(currentContent);
+        if (proofs.some(proof => proof.contentHash === projectedHash)) return true;
+        const rawHash = await sha256(currentContent);
+        return proofs.some(proof => proof.contentHash === rawHash);
+    }
+
+    private async checkSingleNoteUpdate(
+        file: TFile,
+        before: string,
+        rendered: string,
+        task: SyncTask,
+    ): Promise<{ ok: true; next: string; force: boolean; unchanged: boolean } | { ok: false; reason: string }> {
+        let next: string;
+        try {
+            next = preserveLocalProperties(
+                before,
+                preserveLocalTemplateValues(before, rendered, task.id, task.local_values, this.settings.frontmatterTemplate),
+            );
+        } catch (error) {
+            const authorized = this.noteReplacement.get(task.id);
+            if (authorized !== undefined) {
+                const beforeMatches = before === authorized.before;
+                const proposedMatches = authorized.proposed === undefined || rendered === authorized.proposed;
+                if (beforeMatches && proposedMatches) {
+                    return { ok: true, next: rendered, force: true, unchanged: rendered === before };
+                }
+                this.localEditConflicts.set(task.id, {
+                    taskId: task.id,
+                    filepath: file.path,
+                    before,
+                    proposed: rendered,
+                    mode: 'single',
+                });
+                return { ok: false, reason: '确认后本地或云端内容已变化，请重新查看差异后再应用云端更新' };
+            }
+            this.localEditConflicts.set(task.id, {
+                taskId: task.id,
+                filepath: file.path,
+                before,
+                proposed: rendered,
+                mode: 'single',
+            });
+            return {
+                ok: false,
+                reason: error instanceof Error
+                    ? `本地笔记 YAML 属性解析失败（${error.message}），已保留原文件；请修复 YAML 或确认备份后应用云端更新`
+                    : '检测到本地笔记 YAML 属性损坏，已保留原文件；请修复 YAML 或确认备份后应用云端更新',
+            };
+        }
+        const authorized = this.noteReplacement.get(task.id);
+        if (authorized !== undefined) {
+            const beforeMatches = before === authorized.before;
+            const proposedMatches = authorized.proposed === undefined || next === authorized.proposed;
+            if (!beforeMatches || !proposedMatches) {
+                this.localEditConflicts.set(task.id, {
+                    taskId: task.id,
+                    filepath: file.path,
+                    before,
+                    proposed: next,
+                    mode: 'single',
+                });
+                return { ok: false, reason: '确认后本地或云端内容已变化，请重新查看差异后再应用云端更新' };
+            }
+            return { ok: true, next, force: true, unchanged: next === before };
+        }
+        if (next === before) {
+            return { ok: true, next, force: false, unchanged: true };
+        }
+        if (await this.matchesStoredProof(task.id, before, 'single')) {
+            return { ok: true, next, force: false, unchanged: false };
+        }
+        this.localEditConflicts.set(task.id, {
+            taskId: task.id,
+            filepath: file.path,
+            before,
+            proposed: next,
+            mode: 'single',
+        });
+        return {
+            ok: false,
+            reason: '检测到本地笔记已被编辑，已保留原正文；请确认备份后再应用云端更新',
+        };
+    }
+
+    private async modifyPreservingLocal(
+        vault: Vault,
+        file: TFile,
+        content: string,
+        task?: SyncTask,
+        options?: { before?: string; next?: string; backupBeforeWrite?: boolean },
+    ): Promise<string> {
+        const before = options?.before ?? await vault.read(file);
+        const next = options?.next ?? preserveLocalProperties(before, task ? preserveLocalTemplateValues(before,content,task.id,task.local_values,this.settings.frontmatterTemplate) : content);
+        if (options?.backupBeforeWrite && task) {
+            await backupNote(vault, task.id, before);
+        }
         await vault.process(file, current => {
-            if (current !== before) throw new Error('写入期间笔记已变化，请重试');
+            if (current !== before) throw new ConcurrentNoteEditError('写入期间笔记已变化，请重试');
             return next;
         });
+        return next;
+    }
+
+    private async recordSingleNoteProof(taskId: number, filepath: string, writtenContent: string): Promise<void> {
+        this.noteContentProofs[taskId] = {
+            filepath,
+            contentHash: await this.computeSingleNoteHash(writtenContent),
+        };
+        this.localEditConflicts.delete(taskId);
+        this.noteReplacement.delete(taskId);
+    }
+
+    private async recordDailyBlockProof(taskId: number, filepath: string, blockContent: string): Promise<void> {
+        this.noteContentProofs[taskId] = {
+            filepath,
+            contentHash: await sha256(blockContent),
+        };
+        this.localEditConflicts.delete(taskId);
+        this.noteReplacement.delete(taskId);
     }
 
     private async renderToVaultUnlocked(
@@ -804,11 +1158,15 @@ export class SyncService {
         writer.warnedUnmanagedDailyPaths = this.warnedUnmanagedDailyPaths;
         writer.archiveCollisions = this.archiveCollisions;
         writer.legacyProofs = this.legacyProofs;
+        writer.noteContentProofs = this.noteContentProofs;
+        writer.localEditConflicts = this.localEditConflicts;
+        writer.noteReplacement = this.noteReplacement;
         writer.subscriptionReplacement = this.subscriptionReplacement;
         try {
             return await writer.writeTaskToVault(vault, task, folderTemplate, template);
         } finally {
             this.subscriptionReplacement.delete(task.id);
+            this.noteReplacement.delete(task.id);
             this.collisionTaskIds = writer.collisionTaskIds;
             this.pendingTaskIds = writer.pendingTaskIds;
         }
@@ -918,7 +1276,7 @@ export class SyncService {
             return finalize(await this.renderMergedTask(vault, localizedTask, folder, body, assetResult, restoring));
         }
 
-        const content = this.renderSingleTask(localizedTask, body);
+        const content = this.renderSingleTask(localizedTask, body, true);
 
         const filename = this.generateFilename(localizedTask);
         const filepath = [folder, filename].filter(Boolean).join('/');
@@ -932,7 +1290,18 @@ export class SyncService {
                 if (this.hasTaskMarker(fileContent, task.id)) {
                     if (mappedPath !== filepath) {
                         if (this.isTaskCollisionPath(mappedPath, task.id)) {
-                            await this.modifyPreservingLocal(vault, mappedFile, content, task);
+                            const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task);
+                            if (!check.ok) {
+                                return { filepath: mappedPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                            }
+                            const written = check.unchanged
+                                ? fileContent
+                                : await this.modifyPreservingLocal(vault, mappedFile, content, task, {
+                                    before: fileContent,
+                                    next: check.next,
+                                    backupBeforeWrite: check.force,
+                                });
+                            await this.recordSingleNoteProof(task.id, mappedPath, written);
                             this.taskFileMap[task.id] = mappedPath;
                             this.collisionTaskIds.add(task.id);
                             return finalize(this.completedResult(task.id, mappedPath, assetResult));
@@ -948,15 +1317,92 @@ export class SyncService {
                             }
                             const targetContent = await vault.read(existingTarget);
                             if (this.hasTaskMarker(targetContent, task.id)) {
-                                await this.modifyPreservingLocal(vault, existingTarget, content, task);
-                                try {
-                                    if (!this.fileManager) {
-                                        throw new Error('FileManager unavailable');
+                                const authorized = this.noteReplacement.get(task.id);
+                                const computeDuplicateNext = (targetText: string): string => {
+                                    try {
+                                        return preserveLocalProperties(
+                                            targetText,
+                                            preserveLocalTemplateValues(targetText, content, task.id, task.local_values, this.settings.frontmatterTemplate),
+                                        );
+                                    } catch {
+                                        return content;
                                     }
-                                    await this.fileManager.trashFile(mappedFile);
-                                } catch (error) {
-                                    console.warn(`Clip2MD: 清理旧文件失败 ${mappedPath}: ${String(error)}`);
+                                };
+                                const duplicateDiffers = fileContent !== targetContent;
+                                if (duplicateDiffers || authorized !== undefined) {
+                                    const latestMapped = await vault.read(mappedFile);
+                                    const latestTarget = await vault.read(existingTarget);
+                                    const nextTarget = computeDuplicateNext(latestTarget);
+                                    const duplicateBefore = `<!-- ${mappedPath} -->\n${latestMapped}\n\n<!-- ${filepath} -->\n${latestTarget}`;
+                                    const beforeMatches = authorized !== undefined && authorized.before === duplicateBefore;
+                                    const proposedMatches = authorized !== undefined && (authorized.proposed === undefined || authorized.proposed === nextTarget);
+                                    if (!beforeMatches || !proposedMatches) {
+                                        this.localEditConflicts.set(task.id, {
+                                            taskId: task.id,
+                                            filepath: mappedPath,
+                                            before: duplicateBefore,
+                                            proposed: nextTarget,
+                                            mode: 'single',
+                                        });
+                                        return {
+                                            filepath: mappedPath,
+                                            skipped: true,
+                                            localEditConflict: true,
+                                            reason: authorized !== undefined
+                                                ? '确认后本地副本或云端内容已变化，请重新查看差异后再合并'
+                                                : `目标路径 ${filename} 已存在同任务副本，且与原文件 ${mappedPath} 正文不同，已保留双方文件`,
+                                            ...assetResult,
+                                        };
+                                    }
+                                    await backupNote(vault, task.id, latestMapped);
+                                    await backupNote(vault, task.id, latestTarget);
+                                    const written = nextTarget === latestTarget
+                                        ? latestTarget
+                                        : await this.modifyPreservingLocal(vault, existingTarget, content, task, {
+                                            before: latestTarget,
+                                            next: nextTarget,
+                                            backupBeforeWrite: false,
+                                        });
+                                    const postWriteMapped = await vault.read(mappedFile);
+                                    if (postWriteMapped !== latestMapped) {
+                                        await backupNote(vault, task.id, postWriteMapped);
+                                        this.noteReplacement.delete(task.id);
+                                        this.localEditConflicts.set(task.id, {
+                                            taskId: task.id,
+                                            filepath: mappedPath,
+                                            before: `<!-- ${mappedPath} -->\n${postWriteMapped}\n\n<!-- ${filepath} -->\n${written}`,
+                                            proposed: written,
+                                            mode: 'single',
+                                        });
+                                        return {
+                                            filepath: mappedPath,
+                                            skipped: true,
+                                            localEditConflict: true,
+                                            reason: '合并期间原稿出现新编辑，已备份并保留原稿与映射，请重新确认',
+                                            ...assetResult,
+                                        };
+                                    }
+                                    // Separate merge write from old-copy deletion: never auto-trash mappedFile
+                                    // during merge so concurrent edits arriving after read can never be lost.
+                                    await this.recordSingleNoteProof(task.id, filepath, written);
+                                    this.taskFileMap[task.id] = filepath;
+                                    return finalize(this.completedResult(task.id, filepath, assetResult));
                                 }
+                                // Automatic sync with an identical target copy: update target safely if needed,
+                                // and preserve the old path copy instead of trashing it automatically so any
+                                // concurrent or fresh edit to mappedFile can never be lost without confirmation.
+                                const check = await this.checkSingleNoteUpdate(existingTarget, targetContent, content, task);
+                                if (!check.ok) {
+                                    return { filepath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                                }
+                                const written = check.unchanged
+                                    ? targetContent
+                                    : await this.modifyPreservingLocal(vault, existingTarget, content, task, {
+                                        before: targetContent,
+                                        next: check.next,
+                                        backupBeforeWrite: check.force,
+                                    });
+                                await this.recordSingleNoteProof(task.id, filepath, written);
                                 this.taskFileMap[task.id] = filepath;
                                 return finalize(this.completedResult(task.id, filepath, assetResult));
                             }
@@ -966,13 +1412,84 @@ export class SyncService {
                                 reason: `目标文件 ${filename} 已存在且不含任务标记，无法重命名，已跳过`,
                             };
                         }
+                        const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task);
+                        if (!check.ok) {
+                            return { filepath: mappedPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                        }
+                        if (check.force) {
+                            await backupNote(vault, task.id, fileContent);
+                        }
                         await vault.rename(mappedFile, filepath);
+                        // Immediately update the task path mapping once rename succeeds so any subsequent
+                        // body-write conflict or failure cannot leave taskFileMap pointing to the old path.
+                        this.taskFileMap[task.id] = filepath;
+                        if (this.noteContentProofs[task.id]?.filepath === mappedPath) {
+                            this.noteContentProofs[task.id] = {
+                                ...this.noteContentProofs[task.id],
+                                filepath,
+                            };
+                        }
+                        const targetFile = vault.getFileByPath(filepath);
+                        if (!targetFile) {
+                            throw new Error(`无法定位同步文件 ${filepath}`);
+                        }
+                        let written: string;
+                        if (check.unchanged) {
+                            written = fileContent;
+                        } else {
+                            try {
+                                written = await this.modifyPreservingLocal(vault, targetFile, content, task, {
+                                    before: fileContent,
+                                    next: check.next,
+                                    backupBeforeWrite: false,
+                                });
+                            } catch (error) {
+                                if (error instanceof ConcurrentNoteEditError) {
+                                    const latest = await vault.read(targetFile);
+                                    let proposed = content;
+                                    try {
+                                        proposed = preserveLocalProperties(
+                                            latest,
+                                            preserveLocalTemplateValues(latest, content, task.id, task.local_values, this.settings.frontmatterTemplate),
+                                        );
+                                    } catch {
+                                        proposed = content;
+                                    }
+                                    this.markPending(task.id);
+                                    this.localEditConflicts.set(task.id, {
+                                        taskId: task.id,
+                                        filepath,
+                                        before: latest,
+                                        proposed,
+                                        mode: 'single',
+                                    });
+                                    return {
+                                        filepath,
+                                        skipped: true,
+                                        localEditConflict: true,
+                                        reason: '写入期间检测到本地新编辑，已保留原正文；请确认后再应用云端更新',
+                                        ...assetResult,
+                                    };
+                                }
+                                throw error;
+                            }
+                        }
+                        await this.recordSingleNoteProof(task.id, filepath, written);
+                        this.taskFileMap[task.id] = filepath;
+                        return finalize(this.completedResult(task.id, filepath, assetResult));
                     }
-                    const targetFile = vault.getFileByPath(filepath);
-                    if (!targetFile) {
-                        throw new Error(`无法定位同步文件 ${filepath}`);
+                    const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task);
+                    if (!check.ok) {
+                        return { filepath: mappedPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
                     }
-                    await this.modifyPreservingLocal(vault, targetFile, content, task);
+                    const written = check.unchanged
+                        ? fileContent
+                        : await this.modifyPreservingLocal(vault, mappedFile, content, task, {
+                            before: fileContent,
+                            next: check.next,
+                            backupBeforeWrite: check.force,
+                        });
+                    await this.recordSingleNoteProof(task.id, filepath, written);
                     this.taskFileMap[task.id] = filepath;
                     return finalize(this.completedResult(task.id, filepath, assetResult));
                 }
@@ -984,7 +1501,18 @@ export class SyncService {
         if (existingFile) {
             const fileContent = await vault.read(existingFile);
             if (this.hasTaskMarker(fileContent, task.id)) {
-                await this.modifyPreservingLocal(vault, existingFile, content, task);
+                const check = await this.checkSingleNoteUpdate(existingFile, fileContent, content, task);
+                if (!check.ok) {
+                    return { filepath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                }
+                const written = check.unchanged
+                    ? fileContent
+                    : await this.modifyPreservingLocal(vault, existingFile, content, task, {
+                        before: fileContent,
+                        next: check.next,
+                        backupBeforeWrite: check.force,
+                    });
+                await this.recordSingleNoteProof(task.id, filepath, written);
                 this.taskFileMap[task.id] = filepath;
                 return finalize(this.completedResult(task.id, filepath, assetResult));
             }
@@ -1010,13 +1538,25 @@ export class SyncService {
                         reason: `目标文件 ${collisionPath} 已存在且不含任务标记，已跳过`,
                     };
                 }
-                await this.modifyPreservingLocal(vault, collisionTarget, content, task);
+                const check = await this.checkSingleNoteUpdate(collisionTarget, collisionContent, content, task);
+                if (!check.ok) {
+                    return { filepath: collisionPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                }
+                const written = check.unchanged
+                    ? collisionContent
+                    : await this.modifyPreservingLocal(vault, collisionTarget, content, task, {
+                        before: collisionContent,
+                        next: check.next,
+                        backupBeforeWrite: check.force,
+                    });
+                await this.recordSingleNoteProof(task.id, collisionPath, written);
                 this.taskFileMap[task.id] = collisionPath;
                 this.collisionTaskIds.add(task.id);
                 return finalize(this.completedResult(task.id, collisionPath, assetResult));
             }
             const createPath = this.nextAvailableMarkdownPath(vault, collisionPath);
             await vault.create(createPath, content);
+            await this.recordSingleNoteProof(task.id, createPath, content);
             this.taskFileMap[task.id] = createPath;
             this.collisionTaskIds.add(task.id);
             return finalize(this.completedResult(task.id, createPath, assetResult));
@@ -1025,6 +1565,7 @@ export class SyncService {
         const createPath = this.nextAvailableMarkdownPath(vault, filepath);
 
         await vault.create(createPath, content);
+        await this.recordSingleNoteProof(task.id, createPath, content);
         this.taskFileMap[task.id] = createPath;
         return finalize(this.completedResult(task.id, createPath, assetResult));
     }
@@ -1034,7 +1575,7 @@ export class SyncService {
         const template=parseDocument(this.settings.frontmatterTemplate.replace(/^---\r?\n/, '').replace(/\r?\n---[ \t]*$/, ''));
         const fields:string[]=['clip2md_ai_title'];
         if(isMap(template.contents))for(const pair of template.contents.items)if(isScalar(pair.key)&&isScalar(pair.value)&&typeof pair.value.value==='string'&&(/\{\{(?:title|note_content)\}\}/.test(pair.value.value)||pair.value.value.includes('{{note_title}}')&&this.getNoteTitle(task)===task.ai_title))fields.push(String(pair.key.value));
-        let rendered=this.renderSingleTask(task,body);
+        let rendered=this.renderSingleTask(task,body,true);
         if(task.subscription_context)rendered=withMetadata(rendered,{...task.subscription_context,task_id:task.id,title:this.getNoteTitle(task),url:task.url});
         const front=/^(---\r?\n)([\s\S]*?)(\r?\n---)/.exec(rendered);
         if(front) {const doc=parseDocument(front[2]); if(doc.errors.length)throw new LocalAIConflict("笔记属性无效");doc.set('clip2md_ai_title',task.ai_title||'');rendered=front[1]+doc.toString().trimEnd()+front[3]+rendered.slice(front[0].length);}
@@ -1084,7 +1625,7 @@ export class SyncService {
                   )
                 : next;
         };
-        const rendered = this.renderSingleTask(task, body);
+        const rendered = this.renderSingleTask(task, body, true);
         let cloud = await managedRegion('cloud', task.id, stripFrontmatter(rendered).trim());
         const links = await managedRegion('links', task.id, '');
         let path = mappedPath;
@@ -1296,6 +1837,7 @@ export class SyncService {
             this.taskCollisionPath(filepath, task.id),
         );
         await vault.create(createPath, content);
+        await this.recordSingleNoteProof(task.id, createPath, content);
         this.taskFileMap[task.id] = createPath;
         this.collisionTaskIds.add(task.id);
         return finalize(this.completedResult(task.id, createPath, assetResult));
@@ -1336,6 +1878,75 @@ export class SyncService {
         return Boolean(task.note_markdown_content || task.source_markdown_content);
     }
 
+    private async writeDailyBlockSafely(
+        vault: Vault,
+        file: TFile,
+        filepath: string,
+        existingContent: string,
+        block: string,
+        task: SyncTask,
+        assetResult: Pick<SyncResult, 'pendingAssets' | 'failedAssets' | 'localizedAssetCount' | 'unlocalizedImages'>,
+    ): Promise<SyncResult> {
+        const nextBlock = preserveLocalTemplateValues(existingContent, block, task.id, task.local_values);
+        const hasExistingBlock = this.hasMergeBlock(existingContent, task.id);
+        let forceBackup = false;
+        if (hasExistingBlock) {
+            const currentBlock = savedTaskContent(existingContent, task.id);
+            const authorized = this.noteReplacement.get(task.id);
+            if (authorized !== undefined) {
+                const beforeMatches = currentBlock === authorized.before || existingContent === authorized.before;
+                const proposedMatches = authorized.proposed === undefined || nextBlock === authorized.proposed;
+                if (!beforeMatches || !proposedMatches) {
+                    this.localEditConflicts.set(task.id, {
+                        taskId: task.id,
+                        filepath,
+                        before: currentBlock,
+                        proposed: nextBlock,
+                        mode: 'daily',
+                    });
+                    return {
+                        filepath,
+                        skipped: true,
+                        localEditConflict: true,
+                        reason: '确认后本地或云端内容已变化，请重新查看差异后再应用云端更新',
+                        ...assetResult,
+                    };
+                }
+                forceBackup = true;
+            } else if (nextBlock !== currentBlock) {
+                if (!await this.matchesStoredProof(task.id, existingContent, 'daily')) {
+                    this.localEditConflicts.set(task.id, {
+                        taskId: task.id,
+                        filepath,
+                        before: currentBlock,
+                        proposed: nextBlock,
+                        mode: 'daily',
+                    });
+                    return {
+                        filepath,
+                        skipped: true,
+                        localEditConflict: true,
+                        reason: '检测到按日合并笔记中的任务区块已被编辑，已保留原正文；请确认备份后再应用云端更新',
+                        ...assetResult,
+                    };
+                }
+            }
+        }
+        const next = this.applyDailyFrontmatter(this.upsertMergeBlock(existingContent, task.id, nextBlock), task, true);
+        if (forceBackup) {
+            await backupNote(vault, task.id, existingContent);
+        }
+        if (next.content !== existingContent) {
+            await vault.process(file, current => {
+                if (current !== existingContent) throw new Error('写入期间笔记已变化，请重试');
+                return next.content;
+            });
+        }
+        await this.recordDailyBlockProof(task.id, filepath, nextBlock);
+        this.taskFileMap[task.id] = filepath;
+        return { ...this.completedResult(task.id, filepath, assetResult), warning: this.dailyWarning(filepath, next.warning) };
+    }
+
     private async renderMergedTask(
         vault: Vault,
         task: SyncTask,
@@ -1344,7 +1955,6 @@ export class SyncService {
         assetResult: Pick<SyncResult, 'pendingAssets' | 'failedAssets' | 'localizedAssetCount' | 'unlocalizedImages'>,
         restoring: boolean,
     ): Promise<SyncResult> {
-        await this.ensureFolder(vault, folder);
         const mergedBase = this.sanitizeFilenameSegment(`${this.formatDateForFilename(task.created_at)}-${this.getSourceLabel(task)}`) || `merged-${task.id}`;
         const targetPath = `${folder}/${mergedBase}.md`;
         const block = this.buildMergeBlock(task.id, this.getNoteTitle(task), content, task);
@@ -1353,9 +1963,7 @@ export class SyncService {
         if (mappedFile) {
             const mappedContent = await vault.read(mappedFile);
             if (this.hasMergeBlock(mappedContent, task.id)) {
-                const next = this.applyDailyFrontmatter(this.upsertMergeBlock(mappedContent, task.id, preserveLocalTemplateValues(mappedContent,block,task.id,task.local_values)), task);
-                await vault.modify(mappedFile, next.content);
-                return { ...this.completedResult(task.id, mappedPath, assetResult), warning: this.dailyWarning(mappedPath, next.warning) };
+                return this.writeDailyBlockSafely(vault, mappedFile, mappedPath, mappedContent, block, task, assetResult);
             }
         }
         let filepath = targetPath;
@@ -1375,16 +1983,16 @@ export class SyncService {
 
         if (!existing) {
             const initial = `# ${this.getSourceLabel(task)} · ${this.formatDateForFilename(task.created_at)}\n\n${block}`;
-            await vault.create(filepath, this.applyDailyFrontmatter(initial, task).content);
+            const rendered = this.applyDailyFrontmatter(initial, task, true).content;
+            await this.ensureFolder(vault, folder);
+            await vault.create(filepath, rendered);
+            await this.recordDailyBlockProof(task.id, filepath, block);
             this.taskFileMap[task.id] = filepath;
             return this.completedResult(task.id, filepath, assetResult);
         }
 
         const existingContent = await vault.read(existing);
-        const next = this.applyDailyFrontmatter(this.upsertMergeBlock(existingContent, task.id, preserveLocalTemplateValues(existingContent,block,task.id,task.local_values)), task);
-        await vault.modify(existing, next.content);
-        this.taskFileMap[task.id] = filepath;
-        return { ...this.completedResult(task.id, filepath, assetResult), warning: this.dailyWarning(filepath, next.warning) };
+        return this.writeDailyBlockSafely(vault, existing, filepath, existingContent, block, task, assetResult);
     }
 
     private dailyWarning(path: string, warning?: string): string | undefined {
@@ -1393,8 +2001,12 @@ export class SyncService {
         return `${path}：${warning}`;
     }
 
-    private applyDailyFrontmatter(content: string, task: SyncTask): { content: string; warning?: string } {
+    private applyDailyFrontmatter(content: string, task: SyncTask, strict = false): { content: string; warning?: string } {
         const frontmatter = this.renderDailyFrontmatter(content, task);
+        if (strict) {
+            const check = validateRenderedFrontmatter(frontmatter, 'daily', this.settings.dailyMergeFrontmatterTemplate);
+            if (!check.valid) throw new Error(check.message);
+        }
         const managed = /^---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n<!-- clip2md-daily-frontmatter:v1 -->/;
         if (managed.test(content)) {
             return { content: preserveLocalProperties(content, content.replace(managed, () => `${frontmatter}\n${DAILY_FRONTMATTER_MARKER}`)) };
@@ -1418,7 +2030,7 @@ export class SyncService {
         ]).join('\n') || '  []';
         return this.replaceTemplateVariables(this.settings.dailyMergeFrontmatterTemplate || DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, {
             '{{title}}': JSON.stringify(`${source} · ${date}`).slice(1, -1),
-            '{{date}}': date,
+            '{{date}}': JSON.stringify(date).slice(1, -1),
             '{{source}}': JSON.stringify(source).slice(1, -1),
             '{{tags}}': JSON.stringify(tags),
             '{{task_count}}': String(tasks.length),
@@ -1612,23 +2224,50 @@ export class SyncService {
                         replacements.set(remoteUrl, null);
                         continue;
                     }
-                    const safeName = `${this.hash(identity)}.${extension}`;
-                    const path = `${imageFolder}/${safeName}`;
+                    const baseStem = this.hash(identity);
+                    const defaultPath = `${imageFolder}/${baseStem}.${extension}`;
                     if (!imageFolderReady) {
                         await this.ensureFolder(vault, imageFolder);
                         imageFolderReady = true;
                     }
-                    const existingImage = vault.getAbstractFileByPath(path);
+                    const incomingHash = await sha256(bytes);
+                    let path = defaultPath;
+                    const existingImage = vault.getAbstractFileByPath(defaultPath);
                     if (existingImage && !(existingImage instanceof TFile)) {
-                        throw new Error(`图片路径 ${path} 已被文件夹占用`);
+                        throw new Error(`图片路径 ${defaultPath} 已被文件夹占用`);
                     }
                     if (!existingImage) {
-                        await vault.createBinary(path, bytes);
+                        await vault.createBinary(defaultPath, bytes);
                     } else {
-                        // A filename alone is not identity proof. Compare with
-                        // the freshly fetched asset before reusing local bytes.
-                        const same = task.ack_scope && await sha256(await vault.readBinary(existingImage)) === await sha256(bytes);
-                        if (!same) await vault.modifyBinary(existingImage, bytes);
+                        // A filename alone is not identity proof, and the user may have
+                        // edited/annotated the existing local attachment while the note
+                        // itself may still skip on a local-edit conflict. Reuse only when
+                        // bytes match; otherwise write to a distinct content-hashed sibling
+                        // path and switch references only if the note write succeeds.
+                        const existingHash = await sha256(await vault.readBinary(existingImage));
+                        if (existingHash !== incomingHash) {
+                            const suffix = incomingHash.slice(0, 8);
+                            let candidate = `${imageFolder}/${baseStem}-${suffix}.${extension}`;
+                            let attempt = 1;
+                            while (true) {
+                                const existingCandidate = vault.getAbstractFileByPath(candidate);
+                                if (!existingCandidate) {
+                                    await vault.createBinary(candidate, bytes);
+                                    path = candidate;
+                                    break;
+                                }
+                                if (!(existingCandidate instanceof TFile)) {
+                                    candidate = `${imageFolder}/${baseStem}-${suffix}-${attempt++}.${extension}`;
+                                    continue;
+                                }
+                                const candidateHash = await sha256(await vault.readBinary(existingCandidate));
+                                if (candidateHash === incomingHash) {
+                                    path = candidate;
+                                    break;
+                                }
+                                candidate = `${imageFolder}/${baseStem}-${suffix}-${attempt++}.${extension}`;
+                            }
+                        }
                     }
                     localizedAssets.add(stableImageIdentity(remoteUrl));
                     downloaded.set(identity, path);
@@ -1780,22 +2419,22 @@ export class SyncService {
             const match = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n)?)$/.exec(renderedYaml);
             if (!match) return renderedYaml;
             const doc = parseDocument(match[2]);
-            if (doc.errors.length || !isMap(doc.contents) || doc.has('ai_entities')) return renderedYaml;
+            if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow || doc.has('ai_entities')) return renderedYaml;
             return `${match[1]}${match[2].replace(/\r?\n$/, '')}\nai_entities: ${aiEntitiesValue}${match[3]}`;
         };
 
         if (template && template.trim()) {
             const replacements = {
                 '{{note_title}}': JSON.stringify(this.getNoteTitle(task)).slice(1, -1),
-                '{{title}}': title.replace(/"/g, '\\"'),
+                '{{title}}': JSON.stringify(title).slice(1, -1),
                 '{{source_title}}': JSON.stringify(task.source_title || '').slice(1, -1),
                 '{{source_title_or_title}}': JSON.stringify(task.source_title || task.title || `untitled-${task.id}`).slice(1, -1),
                 '{{display_title}}': JSON.stringify(task.display_title || task.title || task.source_title || `untitled-${task.id}`).slice(1, -1),
-                '{{source_date}}': task.source_date || '',
+                '{{source_date}}': JSON.stringify(task.source_date || '').slice(1, -1),
                 '{{created_at}}': createdAt,
-                '{{source}}': this.getSourceLabel(task).replace(/"/g, '\\"'),
-                '{{duration}}': task.duration_seconds ? this.formatDuration(task.duration_seconds) : '',
-                '{{content_type}}': task.content_type || '',
+                '{{source}}': JSON.stringify(this.getSourceLabel(task)).slice(1, -1),
+                '{{duration}}': JSON.stringify(task.duration_seconds ? this.formatDuration(task.duration_seconds) : '').slice(1, -1),
+                '{{content_type}}': JSON.stringify(task.content_type || '').slice(1, -1),
                 '{{task_id}}': String(task.id),
                 '{{tags}}': tagsValue,
                 '{{ai_folder}}': JSON.stringify(this.getSafeAiFolder(task)).slice(1, -1),
@@ -1821,7 +2460,7 @@ export class SyncService {
             lines.push(`duration: "${this.formatDuration(task.duration_seconds)}"`);
         }
         if (task.content_type) {
-            lines.push(`content_type: "${task.content_type}"`);
+            lines.push(`content_type: ${JSON.stringify(task.content_type)}`);
         }
         lines.push(`tags: ${tagsValue}`);
         if (aiEntities.length > 0) {
@@ -1846,9 +2485,13 @@ export class SyncService {
         return resolveNoteTitle(this.settings, task, this.getSourceLabel(task), this.formatDateForFilename(task.created_at));
     }
 
-    private renderSingleTask(task: SyncTask, body: string): string {
+    private renderSingleTask(task: SyncTask, body: string, strict = false): string {
         const title = task.title || this.extractTitle(task.note_markdown_content || task.source_markdown_content || '');
         const frontmatter = this.generateFrontmatter(task, title);
+        if (strict) {
+            const check = validateRenderedFrontmatter(frontmatter, 'single', this.settings.frontmatterTemplate);
+            if (!check.valid) throw new Error(check.message);
+        }
         const marker = `<!-- biji-task-id:${task.id} -->`;
         const content = [frontmatter, marker, body].filter(Boolean).join('\n\n');
         return task.comment_source

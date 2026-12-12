@@ -25,6 +25,7 @@ export interface LocalDeviceState {
     credentialName?: string;
     cursor: string | null;
     taskFileMap: Record<number, string>;
+    noteContentProofs?: Record<number, { filepath: string; contentHash: string }>;
     pendingTaskIds: number[];
     ignoredTaskIds: number[];
     pendingAcks: PendingSyncAck[];
@@ -68,6 +69,15 @@ export function readLocalDeviceState(app: App): LocalDeviceState | null {
         || !Array.isArray(state.imageOmissionDeleteConsent.modes)
         || state.imageOmissionDeleteConsent.modes.some(mode => !['full', 'note', 'source'].includes(mode)))) {
         throw new Error('本机忽略图片删除确认状态损坏，已暂停同步');
+    }
+    if (state.noteContentProofs !== undefined) {
+        const proofs = state.noteContentProofs;
+        if (!proofs || typeof proofs !== 'object' || Array.isArray(proofs)
+            || Object.entries(proofs).some(([id, proof]) => !positiveId(Number(id))
+                || !proof || typeof proof !== 'object' || Array.isArray(proof)
+                || typeof proof.filepath !== 'string' || typeof proof.contentHash !== 'string')) {
+            throw new Error('本机笔记内容校验状态损坏，已暂停同步以避免误覆盖本地编辑');
+        }
     }
     const subscriptions = state.subscriptions;
     if (subscriptions !== undefined && !isSubscriptionDeviceState(subscriptions)) {

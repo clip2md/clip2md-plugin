@@ -44,6 +44,7 @@ import {
   SyncResult,
   SyncService,
   SyncTask,
+  validateFrontmatterTemplate,
   validateMarkdownBodyTemplate,
 } from "./sync";
 import {
@@ -473,6 +474,7 @@ export default class BijiSyncPlugin extends Plugin {
     this.syncService.logger = this.logger;
     this.syncService.setCursor(this.localState.cursor);
     this.syncService.loadTaskFileMap(this.localState.taskFileMap);
+    this.syncService.loadNoteContentProofs?.(this.localState.noteContentProofs ?? {});
     this.syncService.loadIgnoredTaskIds(this.localState.ignoredTaskIds);
     this.syncService.loadPendingTaskIds(this.localState.pendingTaskIds);
     this.syncAckQueue = new SyncAckQueue(
@@ -1204,6 +1206,9 @@ export default class BijiSyncPlugin extends Plugin {
       credentialName: this.settings.credentialName,
       cursor: this.syncService?.getCursor() ?? null,
       taskFileMap: { ...(this.syncService?.getTaskFileMap() ?? {}) },
+      ...(this.syncService?.getNoteContentProofs && Object.keys(this.syncService.getNoteContentProofs()).length > 0
+        ? { noteContentProofs: { ...this.syncService.getNoteContentProofs() } }
+        : {}),
       pendingTaskIds: [...(this.syncService?.getPendingTaskIds() ?? [])],
       ignoredTaskIds: [...(this.syncService?.getIgnoredTaskIds() ?? [])],
       restoreMissingMappedTasksOnNextSync:
@@ -1426,6 +1431,10 @@ export default class BijiSyncPlugin extends Plugin {
 
   validateTemplate(template: string) {
     return this.syncService.validateTemplate(template);
+  }
+
+  validateFrontmatterTemplate(template: string, kind: "single" | "daily" = "single") {
+    return validateFrontmatterTemplate(template, kind, this.settings);
   }
 
   async applyOnboardingSettings(input: {
@@ -1687,6 +1696,7 @@ export default class BijiSyncPlugin extends Plugin {
           this.localState.subscriptions = state;
           this.syncService.setCursor(null);
           this.syncService.loadTaskFileMap({});
+          this.syncService.loadNoteContentProofs?.({});
           this.syncService.loadPendingTaskIds([]);
           this.syncService.loadIgnoredTaskIds([]);
           this.syncAckQueue.load([]);
@@ -2154,12 +2164,47 @@ export default class BijiSyncPlugin extends Plugin {
     );
     if (!templateValidation.valid) {
       await this.syncAckQueue.flush();
+      this.logger?.log("sync.template_invalid", { source: trigger, stage: "preflight", reason: "body" }, "warn");
       if (trigger === "manual") {
         new Notice(`Clip2MD: ${templateValidation.message}`, 8000);
         this.openSettingsTab();
       }
       console.warn(`Clip2MD: ${templateValidation.message}`);
       return undefined;
+    }
+
+    const frontmatterValidation = validateFrontmatterTemplate(
+      this.settings.frontmatterTemplate || "",
+      "single",
+      this.settings,
+    );
+    if (!frontmatterValidation.valid) {
+      await this.syncAckQueue.flush();
+      this.logger?.log("sync.template_invalid", { source: trigger, stage: "preflight", reason: "frontmatter" }, "warn");
+      if (trigger === "manual") {
+        new Notice(`Clip2MD: ${frontmatterValidation.message}`, 8000);
+        this.openSettingsTab();
+      }
+      console.warn(`Clip2MD: ${frontmatterValidation.message}`);
+      return undefined;
+    }
+
+    if (this.settings.mergeMode === "daily") {
+      const dailyFrontmatterValidation = validateFrontmatterTemplate(
+        this.settings.dailyMergeFrontmatterTemplate || "",
+        "daily",
+        this.settings,
+      );
+      if (!dailyFrontmatterValidation.valid) {
+        await this.syncAckQueue.flush();
+        this.logger?.log("sync.template_invalid", { source: trigger, stage: "preflight", reason: "daily_frontmatter" }, "warn");
+        if (trigger === "manual") {
+          new Notice(`Clip2MD: ${dailyFrontmatterValidation.message}`, 8000);
+          this.openSettingsTab();
+        }
+        console.warn(`Clip2MD: ${dailyFrontmatterValidation.message}`);
+        return undefined;
+      }
     }
 
     this.syncing = true;
@@ -2667,6 +2712,48 @@ export default class BijiSyncPlugin extends Plugin {
         this.syncWriteInProgress = false;
       }
 
+      if (result.localEditConflict) {
+        const conflict = this.syncService.localEditConflict(task.id);
+        new Notice(
+          `Clip2MD: 任务 #${task.id} 检测到本地编辑，已保留原正文。`,
+          8000,
+        );
+        if (conflict) {
+          const modal = new Modal(this.app);
+          modal.titleEl.setText(`任务 #${task.id}：本地笔记冲突`);
+          modal.contentEl.createEl("p", {
+            text: "检测到你在 Obsidian 中编辑了该笔记。默认保留本地内容；如选择应用云端更新，会先备份当前文件到 .clip2md-note-backups 目录。",
+          });
+          for (const [label, text] of [
+            ["本地当前内容", conflict.before],
+            ["云端待同步内容", conflict.proposed],
+          ]) {
+            modal.contentEl.createEl("h3", { text: label });
+            const area = modal.contentEl.createEl("textarea");
+            area.value = text;
+            area.readOnly = true;
+            area.rows = 7;
+          }
+          new Setting(modal.contentEl)
+            .addButton((b) =>
+              b.setButtonText("保留本地修改").onClick(() => {
+                this.syncService.clearLocalEditConflict(task.id);
+                this.syncService.removePending?.(task.id);
+                void this.persistSyncState();
+                modal.close();
+              }),
+            )
+            .addButton((b) =>
+              b.setButtonText("备份原文件并应用云端更新").onClick(() => {
+                this.syncService.authorizeNoteReplacement(task.id, conflict.before, conflict.proposed);
+                this.syncService.markPending(task.id);
+                modal.close();
+                void this.syncNow();
+              }),
+            );
+          modal.open();
+        }
+      }
       if(result.desktopConflict) {
         const migration=this.syncService.desktopMigration(task.id);
         if(migration) {

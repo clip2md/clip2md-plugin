@@ -13,7 +13,7 @@ import {
     type BijiSyncSettings,
 } from './settings';
 import { SyncService } from './sync';
-import { NoteContentSettings } from './note-content-settings';
+import { NoteContentSettings, insertPropertyVariable } from './note-content-settings';
 import { parse } from 'yaml';
 import { MarkdownRenderer, Platform } from 'obsidian';
 import { LOCAL_VARIABLES, LOCAL_VARIABLE_DESCRIPTIONS } from './desktop-variables';
@@ -322,14 +322,82 @@ describe('unified note content settings', () => {
         expect(document.activeElement).toBe(p.body);
         p.view.dispose();
     });
-    it('reports malformed property YAML while keeping source available', () => {
+    it('reports malformed property YAML while keeping source available without overwriting saved settings', () => {
         const p = setup();
+        const savedBefore = p.plugin.settings.frontmatterTemplate;
         input(p.properties, '---\ntitle: [broken\n---');
         p.flushPreviews();
+        expect(p.plugin.settings.frontmatterTemplate).toBe(savedBefore);
+        expect(p.plugin.saveSettings).not.toHaveBeenCalled();
+        expect(p.container.querySelector('[role="status"]')!.textContent).toContain('未保存');
         expect(p.container.querySelector('[role=alert]')!.textContent).toContain('属性 YAML 无效');
         expect(p.container.querySelector('pre')!.textContent).toContain('[broken');
         click(p.container, '定位到属性模板');
         expect(document.activeElement).toBe(p.properties);
+        p.view.dispose();
+    });
+
+    it('blocks saving frontmatter templates with trailing tokens after closing --- and restores cleanly', () => {
+        const p = setup();
+        const savedBefore = p.plugin.settings.frontmatterTemplate;
+        input(p.properties, `${NEW_DEFAULT_FRONTMATTER_TEMPLATE}{{tags}}`);
+        p.flushPreviews();
+        expect(p.plugin.settings.frontmatterTemplate).toBe(savedBefore);
+        expect(p.plugin.saveSettings).not.toHaveBeenCalled();
+        expect(p.container.querySelector('[role="status"]')!.textContent).toContain('未保存');
+        expect(p.container.querySelector('[role=alert]')!.textContent).toContain('单独一行的 ---');
+
+        click(p.properties.closest('.clip2md-content-editor')!, '恢复默认属性');
+        p.flushPreviews();
+        expect(p.plugin.settings.frontmatterTemplate).toBe(NEW_DEFAULT_FRONTMATTER_TEMPLATE);
+        expect(p.plugin.saveSettings).toHaveBeenCalledTimes(1);
+        expect(p.container.querySelector('[role=alert]')).toBeNull();
+        p.view.dispose();
+    });
+
+    it('inserts property variables safely without corrupting --- boundaries and respects YAML quoting rules', () => {
+        const p = setup();
+        p.properties.value = NEW_DEFAULT_FRONTMATTER_TEMPLATE;
+        p.plugin.settings.frontmatterTemplate = NEW_DEFAULT_FRONTMATTER_TEMPLATE;
+        const propEditor = p.properties.closest('.clip2md-content-editor')!;
+
+        // Cursor at very end right after closing `---`: clicking existing {{tags}} must NOT produce `---{{tags}}`.
+        p.properties.setSelectionRange(p.properties.value.length, p.properties.value.length);
+        click(propEditor, '标签 {{tags}}');
+        expect(p.properties.value).toBe(NEW_DEFAULT_FRONTMATTER_TEMPLATE);
+        expect(p.properties.value.slice(p.properties.selectionStart, p.properties.selectionEnd)).toBe('{{tags}}');
+        expect(p.container.querySelector('[role="status"]')!.textContent).toContain('已包含 {{tags}}');
+        expect(p.plugin.saveSettings).not.toHaveBeenCalled();
+
+        // Cursor at very end right after closing `---`: clicking a new text variable appends a quoted YAML line before `---`.
+        p.properties.setSelectionRange(p.properties.value.length, p.properties.value.length);
+        click(propEditor, '来源 {{source}}');
+        expect(p.properties.value).toContain('\nsource: "{{source}}"\n---');
+        expect(p.properties.value).not.toContain('---{{source}}');
+        expect(p.plugin.settings.frontmatterTemplate).toBe(p.properties.value);
+        expect(p.plugin.saveSettings).toHaveBeenCalledTimes(1);
+
+        // Pure helper checks for boundary, quote-context, unquoted-array, and empty-editor insertion.
+        expect(insertPropertyVariable('', 0, 0, 'tags').value).toBe('---\ntags: {{tags}}\n---');
+        expect(insertPropertyVariable('---\ntitle: "{{note_title}}"\n---', 0, 0, 'source').value).toBe('---\ntitle: "{{note_title}}"\nsource: "{{source}}"\n---');
+        const inlineColon = '---\norig:\n---';
+        expect(insertPropertyVariable(inlineColon, 9, 9, 'source_title').value).toBe('---\norig: "{{source_title}}"\n---');
+        const insideQuotes = '---\ntitle: "前缀 "\n---';
+        expect(insertPropertyVariable(insideQuotes, 15, 15, 'note_title').value).toBe('---\ntitle: "前缀 {{note_title}}"\n---');
+        const inlineArray = '---\nmy_tags: \n---';
+        expect(insertPropertyVariable(inlineArray, 13, 13, 'tags').value).toBe('---\nmy_tags: {{tags}}\n---');
+        p.view.dispose();
+    });
+
+    it('warns without blocking when a text property variable is unquoted', async () => {
+        const p = setup();
+        input(p.properties, '---\ntitle: {{note_title}}\ntags: {{tags}}\n---');
+        await Promise.resolve();
+        p.flushPreviews();
+        expect(p.plugin.settings.frontmatterTemplate).toBe('---\ntitle: {{note_title}}\ntags: {{tags}}\n---');
+        expect(p.plugin.saveSettings).toHaveBeenCalledTimes(1);
+        expect(p.container.querySelector('.clip2md-template-warning')?.textContent).toContain('双引号');
+        expect(p.container.querySelector('[role="status"]')?.textContent).toContain('双引号');
         p.view.dispose();
     });
     it('previews two daily tasks and switches editing context without changing merge mode', () => {

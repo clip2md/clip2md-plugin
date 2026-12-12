@@ -175,4 +175,41 @@ describe('local deletion receipt feedback', () => {
         expect(notice.setMessage).toHaveBeenCalledWith('■ ■ ■ ■ ■  同步完成！1 篇文章');
         expect(plugin.getStatusSnapshot().description).not.toContain('未发送删除回执');
     });
+
+    it('stops sync before fetching tasks when frontmatterTemplate is invalid while flushing pending acks', async () => {
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const render = vi.fn();
+        const { plugin } = testPlugin([task], render);
+        const log = vi.fn();
+        plugin.logger = { log } as never;
+        plugin.settings.frontmatterTemplate = `${plugin.settings.frontmatterTemplate}{{tags}}`;
+
+        const summary = await plugin.syncNow('startup');
+
+        expect(summary).toBeUndefined();
+        expect(plugin.syncAckQueue.flush).toHaveBeenCalledTimes(1);
+        expect(plugin.syncService.fetchNextPage).not.toHaveBeenCalled();
+        expect(render).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith('sync.template_invalid', { source: 'startup', stage: 'preflight', reason: 'frontmatter' }, 'warn');
+        warning.mockRestore();
+    });
+
+    it('stops sync before fetching tasks when dailyMergeFrontmatterTemplate is invalid in daily merge mode', async () => {
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const render = vi.fn();
+        const { plugin } = testPlugin([task], render);
+        const log = vi.fn();
+        plugin.logger = { log } as never;
+        plugin.settings.mergeMode = 'daily';
+        plugin.settings.dailyMergeFrontmatterTemplate = '---\ntitle: "{{title}}"\n---{{tags}}';
+
+        const summary = await plugin.syncNow('startup');
+
+        expect(summary).toBeUndefined();
+        expect(plugin.syncAckQueue.flush).toHaveBeenCalledTimes(1);
+        expect(plugin.syncService.fetchNextPage).not.toHaveBeenCalled();
+        expect(render).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith('sync.template_invalid', { source: 'startup', stage: 'preflight', reason: 'daily_frontmatter' }, 'warn');
+        warning.mockRestore();
+    });
 });

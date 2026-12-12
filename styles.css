@@ -627,7 +627,10 @@ input.clip2md-flash {
     .clip2md-note-content button, .clip2md-note-content select, .clip2md-note-content summary { min-height: 48px; }
 }
 
-.clip2md-title-invalid .setting-item-description { color: var(--text-error); }
+.clip2md-title-invalid .setting-item-description,
+.clip2md-settings .clip2md-save-status-error { color: var(--text-error); }
+.clip2md-settings .clip2md-template-warning,
+.clip2md-settings .clip2md-save-status-warning { color: var(--text-warning, var(--text-accent)); }
 
 /* The settings host hides headings; preview headings belong to the note. */
 .clip2md-settings .clip2md-content-preview .clip2md-note-body :is(h1, h2, h3, h4, h5, h6) { display: block; }

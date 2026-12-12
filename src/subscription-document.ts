@@ -65,7 +65,12 @@ export async function ensureArchiveFolder(vault: Vault, path: string): Promise<v
         }
     }
 }
+export async function backupNote(vault: Vault, id: number, content: string, folder = '.clip2md-note-backups'): Promise<string> {
+    await ensureArchiveFolder(vault, folder);
+    const path = `${folder}/${id}-${Date.now()}-${crypto.randomUUID()}.md`;
+    await vault.create(path, content);
+    return path;
+}
 export async function backupSubscription(vault: Vault, id: number, content: string): Promise<void> {
-    await ensureArchiveFolder(vault, '.clip2md-subscription-backups');
-    await vault.create(`.clip2md-subscription-backups/${id}-${Date.now()}-${crypto.randomUUID()}.md`, content);
+    await backupNote(vault, id, content, '.clip2md-subscription-backups');
 }
