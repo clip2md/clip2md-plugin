@@ -2138,4 +2138,997 @@ describe('SyncService', () => {
         expect(vault.content('Clippings/并发新标题.md')).toBe(targetEdited);
         expect(service.localEditConflict(5105)?.proposed).toContain('云端版本 V3（未预览）');
     });
+
+    it('merges only writer-produced pendingTaskIds, collisionTaskIds, and ignoredTaskIds deltas on renderToVault completion', async () => {
+        const settings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+            preventReimportAfterLocalRemoval: true,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        // Seed unmanaged file so Task 5202 triggers collisionTaskIds.add(5202) during renderToVault.
+        await vault.create('Clippings/碰撞笔记.md', '# 用户文件');
+        service.markPending(5201);
+
+        let createStartedResolve!: () => void;
+        const createStarted = new Promise<void>(resolve => {
+            createStartedResolve = resolve;
+        });
+        let releaseCreate!: () => void;
+        const origCreate = vault.create.bind(vault);
+        vault.create = async (path, data) => {
+            if (path.includes('碰撞笔记')) {
+                createStartedResolve();
+                await new Promise<void>(resolve => {
+                    releaseCreate = resolve;
+                });
+            }
+            return origCreate(path, data);
+        };
+
+        const task5202 = makeTask({
+            id: 5202,
+            title: '碰撞笔记',
+            note_markdown_content: '## 智能笔记\n\n正文',
+            source_markdown_content: null,
+        });
+        const writePromise = service.renderToVault(vault as never, task5202, 'Clippings', '{{content}}');
+        await createStarted;
+
+        // While Task 5202 is mid-write, concurrently remove 5201 (e.g. "保留本地修改"), add 5209, and mark 5210 ignored.
+        service.removePending(5201);
+        service.markPending(5209);
+        service.markIgnored(5210);
+
+        releaseCreate();
+        const res = await writePromise;
+        expect(res.skipped).toBe(false);
+
+        // Concurrent mutations to live queues must survive, AND Task 5202's collision delta must be preserved.
+        expect(service.getPendingTaskIds()).toEqual([5209]);
+        expect(service.getIgnoredTaskIds()).toEqual([5210]);
+        expect(service['collisionTaskIds'].has(5202)).toBe(true);
+
+        // Also verify writer.markIgnored(taskId) delta removes only that task without restoring concurrently removed IDs.
+        service.markPending(5202);
+        service.markPending(5211);
+        vault.remove(res.filepath!);
+        let readStartedResolve!: () => void;
+        const readStarted = new Promise<void>(resolve => {
+            readStartedResolve = resolve;
+        });
+        let releaseRead!: () => void;
+        const origVerify = service.verifyTaskFile.bind(service);
+        const verifySpy = vi.spyOn(SyncService.prototype, 'verifyTaskFile').mockImplementationOnce(async function (this: SyncService, v, id) {
+            readStartedResolve();
+            await new Promise<void>(resolve => {
+                releaseRead = resolve;
+            });
+            return origVerify.call(this, v, id);
+        });
+        const ignorePromise = service.renderToVault(vault as never, task5202, 'Clippings', '{{content}}');
+        await readStarted;
+
+        service.removePending(5211);
+        releaseRead();
+        const ignoredRes = await ignorePromise;
+        verifySpy.mockRestore();
+
+        expect(ignoredRes.ignoredLocally).toBe(true);
+        expect(service.getPendingTaskIds()).toEqual([5209]);
+        expect(service.getIgnoredTaskIds()).toEqual([5210, 5202]);
+    });
+
+    it('records version-keyed keepLocalEditConflict for single and daily notes, preserves local edits for same cloud version, and alerts on newer cloud version', async () => {
+        // --- Single note ---
+        const singleSettings = makeSettings({
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const singleService = new SyncService(singleSettings);
+        const vault = new FakeVault();
+        const singleV1 = makeTask({
+            id: 5301,
+            title: '版本保留单篇测试',
+            note_markdown_content: '## 智能笔记\n\n云端初版',
+            source_markdown_content: null,
+        });
+        const first = await singleService.renderToVault(vault as never, singleV1, 'Clippings', '{{content}}');
+        const singlePath = first.filepath!;
+        const locallyEdited = `${String(vault.content(singlePath))}\n\n## 我的本地批注`;
+        await vault.modify(vault.getFileByPath(singlePath)!, locallyEdited);
+
+        const singleV2 = { ...singleV1, note_markdown_content: '## 智能笔记\n\n云端第二版' };
+        const conflictV2 = await singleService.renderToVault(vault as never, singleV2, 'Clippings', '{{content}}');
+        expect(conflictV2.localEditConflict).toBe(true);
+        const v2Conflict = singleService.localEditConflict(5301)!;
+        expect(v2Conflict.proposedHash).toMatch(/^[a-f0-9]{64}$/);
+
+        // Choose keep-local for V2.
+        singleService.markPending(5301);
+        expect(singleService.keepLocalEditConflict(5301, v2Conflict.proposedHash)).toBe(true);
+        expect(singleService.localEditConflict(5301)).toBeUndefined();
+        expect(singleService.getPendingTaskIds()).not.toContain(5301);
+        expect(singleService.getKeptLocalConflictVersions()[5301]).toBe(v2Conflict.proposedHash);
+
+        // Even if the user also adds a local YAML property and V2 is re-delivered (e.g. via pending queue or incremental sync),
+        // it must stay silently kept without re-raising localEditConflict.
+        const withLocalProp = locallyEdited.replace(/^---\n/, '---\nmy_local_note: "keep"\n');
+        await vault.modify(vault.getFileByPath(singlePath)!, withLocalProp);
+        singleService.markPending(5301);
+        const sameVersionRetry = await singleService.renderToVault(vault as never, singleV2, 'Clippings', '{{content}}');
+        expect(sameVersionRetry.skipped).toBe(true);
+        expect(sameVersionRetry.keptLocalModification).toBe(true);
+        expect(sameVersionRetry.localEditConflict).toBeUndefined();
+        expect(singleService.localEditConflict(5301)).toBeUndefined();
+        expect(singleService.getPendingTaskIds()).not.toContain(5301);
+        expect(vault.content(singlePath)).toBe(withLocalProp);
+
+        // When cloud produces V3 (new content hash), conflict MUST re-open and clear stale kept version.
+        const singleV3 = { ...singleV1, note_markdown_content: '## 智能笔记\n\n云端第三版' };
+        const conflictV3 = await singleService.renderToVault(vault as never, singleV3, 'Clippings', '{{content}}');
+        expect(conflictV3.skipped).toBe(true);
+        expect(conflictV3.localEditConflict).toBe(true);
+        expect(conflictV3.keptLocalModification).toBeUndefined();
+        expect(singleService.getKeptLocalConflictVersions()[5301]).toBeUndefined();
+        const v3Conflict = singleService.localEditConflict(5301)!;
+        expect(v3Conflict.proposedHash).not.toBe(v2Conflict.proposedHash);
+
+        // Stale V2 modal click must NOT dismiss or overwrite the newer V3 conflict.
+        singleService.markPending(5301);
+        expect(singleService.keepLocalEditConflict(5301, v2Conflict.proposedHash)).toBe(false);
+        expect(singleService.localEditConflict(5301)?.proposedHash).toBe(v3Conflict.proposedHash);
+        expect(singleService.getPendingTaskIds()).toContain(5301);
+
+        // Authorizing V3 clears keptLocalConflictVersions and applies update cleanly.
+        singleService.authorizeNoteReplacement(5301, v3Conflict.before, v3Conflict.proposed);
+        const applied = await singleService.renderToVault(vault as never, singleV3, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(String(vault.content(singlePath))).toContain('云端第三版');
+        expect(singleService.getKeptLocalConflictVersions()).toEqual({});
+
+        // --- Daily merge note ---
+        const dailySettings = makeSettings({
+            imageMode: 'disabled',
+            mergeMode: 'daily',
+        });
+        const dailyService = new SyncService(dailySettings);
+        const dailyV1 = makeTask({
+            id: 5302,
+            content_source: 'wechat',
+            title: '按日合并保留测试',
+            note_markdown_content: '## 智能笔记\n\n按日初版',
+            source_markdown_content: null,
+        });
+        const dailyFirst = await dailyService.renderToVault(vault as never, dailyV1, 'Clippings', '{{content}}');
+        const dailyPath = dailyFirst.filepath!;
+        const editedDaily = String(vault.content(dailyPath)).replace('按日初版', '按日初版（本地已改）');
+        await vault.modify(vault.getFileByPath(dailyPath)!, editedDaily);
+
+        const dailyV2 = { ...dailyV1, note_markdown_content: '## 智能笔记\n\n按日云端第二版' };
+        const dailyConflictV2 = await dailyService.renderToVault(vault as never, dailyV2, 'Clippings', '{{content}}');
+        expect(dailyConflictV2.localEditConflict).toBe(true);
+        const dailyV2Hash = dailyService.localEditConflict(5302)!.proposedHash;
+        expect(dailyService.keepLocalEditConflict(5302, dailyV2Hash)).toBe(true);
+
+        const dailySameRetry = await dailyService.renderToVault(vault as never, dailyV2, 'Clippings', '{{content}}');
+        expect(dailySameRetry.skipped).toBe(true);
+        expect(dailySameRetry.keptLocalModification).toBe(true);
+        expect(dailySameRetry.localEditConflict).toBeUndefined();
+        expect(vault.content(dailyPath)).toBe(editedDaily);
+
+        const dailyV3 = { ...dailyV1, note_markdown_content: '## 智能笔记\n\n按日云端第三版' };
+        const dailyConflictV3 = await dailyService.renderToVault(vault as never, dailyV3, 'Clippings', '{{content}}');
+        expect(dailyConflictV3.localEditConflict).toBe(true);
+        expect(dailyService.getKeptLocalConflictVersions()[5302]).toBeUndefined();
+        const dailyV3Info = dailyService.localEditConflict(5302)!;
+        dailyService.authorizeNoteReplacement(5302, dailyV3Info.before, dailyV3Info.proposed);
+        const dailyApplied = await dailyService.renderToVault(vault as never, dailyV3, 'Clippings', '{{content}}');
+        expect(dailyApplied.skipped).toBe(false);
+        expect(String(vault.content(dailyPath))).toContain('按日云端第三版');
+    });
+
+    it('delta-merges keptLocalConflictVersions during concurrent renderToVault and clears it on API key switch', async () => {
+        const settings = makeSettings({
+            apiKey: 'key-account-1',
+            imageMode: 'disabled',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+        service.setKeptLocalConflictVersions({ 5403: 'existing-kept-hash' });
+
+        let createStartedResolve!: () => void;
+        const createStarted = new Promise<void>(resolve => {
+            createStartedResolve = resolve;
+        });
+        let releaseCreate!: () => void;
+        const origCreate = vault.create.bind(vault);
+        vault.create = async (path, data) => {
+            if (path.includes('并发写入任务')) {
+                createStartedResolve();
+                await new Promise<void>(resolve => {
+                    releaseCreate = resolve;
+                });
+            }
+            return origCreate(path, data);
+        };
+
+        const taskWriting = makeTask({
+            id: 5402,
+            title: '并发写入任务',
+            note_markdown_content: '正文',
+            source_markdown_content: null,
+        });
+        const writePromise = service.renderToVault(vault as never, taskWriting, 'Clippings', '{{content}}');
+        await createStarted;
+
+        // While Task 5402 is mid-write:
+        // 1) User chooses keep-local for Task 5401.
+        // 2) User authorizes replacement for Task 5403 (clearing its kept-local entry).
+        service.keepLocalEditConflict(5401, 'hash-5401-v2');
+        service.authorizeNoteReplacement(5403, 'before', 'proposed');
+
+        releaseCreate();
+        await writePromise;
+
+        // Both concurrent mutations MUST survive renderToVault's finally delta-merge!
+        expect(service.getKeptLocalConflictVersions()).toEqual({ 5401: 'hash-5401-v2' });
+
+        // Mutating apiKey in place and calling updateSettings MUST clear keptLocalConflictVersions.
+        settings.apiKey = 'key-account-2';
+        service.updateSettings(settings);
+        expect(service.getKeptLocalConflictVersions()).toEqual({});
+    });
+
+    it('computes a stable cloud version key invariant to rotating signed URLs and volatile metadata, while sensitive to real cloud updates', async () => {
+        const service = new SyncService(makeSettings({
+            imageMode: 'local',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        }));
+        const baseTask = makeTask({
+            id: 5500,
+            title: '云端版本稳定性测试',
+            ack_token: 'ack-token-1',
+            updated_at: '2026-12-13T05:00:00Z',
+            note_markdown_content: [
+                '## 智能笔记',
+                '',
+                '![CDN图](https://media.clip2md.cn/assets/u1/pic1.png?sign=1700000000-r1-0-aaa)',
+                '![API图](/api/v1/assets/42?signature=sig-aaa)',
+                '![TOS图](https://bucket.tos-cn-beijing.volces.com/u1/pic2.png?X-Tos-Algorithm=TOS4-HMAC-SHA256&X-Tos-Date=20261213T010000Z&X-Tos-Expires=3600&X-Tos-Signature=tos-111)',
+                '![外链图](https://cdn.example.com/pic3.jpg?w=640&sig=ext-1&expires=1000&token=tok-1)',
+                '<img src="https://bucket.tos-cn-beijing.volces.com/u1/pic4.png?X-Tos-Date=20261213T010000Z&amp;X-Tos-Signature=tos-html-1" alt="html" />',
+                '',
+                '![引用图][img-ref]',
+                '',
+                '[img-ref]: https://media.clip2md.cn/assets/u1/pic5.png?sign=1700000000-r5-0-eee',
+            ].join('\n'),
+            source_markdown_content: '原文 ![原图](https://media.clip2md.cn/assets/u1/src1.png?sign=1700000000-s1-0-111)',
+            local_values: { local_author: 'Alice', local_cover: 'cover.png' },
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    {
+                        id: 42,
+                        url: 'https://media.clip2md.cn/assets/u1/pic1.png?sign=1700000000-r1-0-aaa',
+                        original_url: 'https://cdn.example.com/orig.png?token=t1&w=640',
+                        status: 'READY',
+                    },
+                ],
+            },
+        });
+
+        const rotatedTask: SyncTask = {
+            ...baseTask,
+            ack_token: 'ack-token-2',
+            updated_at: '2026-12-13T06:00:00Z',
+            note_markdown_content: [
+                '## 智能笔记',
+                '',
+                '![CDN图](https://media.clip2md.cn/assets/u1/pic1.png?sign=1700000600-r2-0-bbb)',
+                '![API图](https://api.clip2md.cn/api/v1/assets/42?signature=sig-bbb)',
+                '![TOS图](https://bucket.tos-cn-beijing.volces.com/u1/pic2.png?X-Tos-Algorithm=TOS4-HMAC-SHA256&X-Tos-Date=20261213T020000Z&X-Tos-Expires=3600&X-Tos-Signature=tos-222)',
+                '![外链图](https://cdn.example.com/pic3.jpg?token=tok-2&expires=2000&sig=ext-2&w=640)',
+                '<img src="https://bucket.tos-cn-beijing.volces.com/u1/pic4.png?X-Tos-Date=20261213T020000Z&amp;X-Tos-Signature=tos-html-2" alt="html" />',
+                '',
+                '![引用图][img-ref]',
+                '',
+                '[img-ref]: https://media.clip2md.cn/assets/u1/pic5.png?sign=1700000600-r6-0-fff',
+            ].join('\n'),
+            source_markdown_content: '原文 ![原图](https://media.clip2md.cn/assets/u1/src1.png?sign=1700000600-s2-0-222)',
+            local_values: { local_cover: 'cover.png', local_author: 'Alice' },
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    {
+                        id: 42,
+                        url: 'https://media.clip2md.cn/assets/u1/pic1.png?sign=1700000600-r2-0-bbb',
+                        original_url: 'https://cdn.example.com/orig.png?w=640&token=t2',
+                        status: 'READY',
+                    },
+                ],
+            },
+        };
+
+        const baseKey = await service.computeCloudVersionKey(baseTask, 'single', '{{content}}');
+        const rotatedKey = await service.computeCloudVersionKey(rotatedTask, 'single', '{{content}}');
+        expect(baseKey).toMatch(/^[a-f0-9]{64}$/);
+        expect(rotatedKey).toBe(baseKey);
+
+        // Real cloud updates MUST change the key:
+        const editedMarkdownKey = await service.computeCloudVersionKey(
+            { ...baseTask, note_markdown_content: `${baseTask.note_markdown_content}\n补充段落` },
+            'single',
+            '{{content}}',
+        );
+        const editedTitleKey = await service.computeCloudVersionKey(
+            { ...baseTask, title: '云端修改后的新标题' },
+            'single',
+            '{{content}}',
+        );
+        const editedLocalValuesKey = await service.computeCloudVersionKey(
+            { ...baseTask, local_values: { local_author: 'Bob', local_cover: 'cover.png' } },
+            'single',
+            '{{content}}',
+        );
+        const replacedImagePathKey = await service.computeCloudVersionKey(
+            {
+                ...baseTask,
+                note_markdown_content: baseTask.note_markdown_content!.replace('pic1.png', 'pic1-replaced.png'),
+            },
+            'single',
+            '{{content}}',
+        );
+        const replacedAssetIdKey = await service.computeCloudVersionKey(
+            {
+                ...baseTask,
+                note_markdown_content: baseTask.note_markdown_content!.replace('/api/v1/assets/42', '/api/v1/assets/43'),
+            },
+            'single',
+            '{{content}}',
+        );
+        const changedMeaningfulQueryKey = await service.computeCloudVersionKey(
+            {
+                ...baseTask,
+                note_markdown_content: baseTask.note_markdown_content!.replace('w=640', 'w=1280'),
+            },
+            'single',
+            '{{content}}',
+        );
+
+        expect(editedMarkdownKey).not.toBe(baseKey);
+        expect(editedTitleKey).not.toBe(baseKey);
+        expect(editedLocalValuesKey).not.toBe(baseKey);
+        expect(replacedImagePathKey).not.toBe(baseKey);
+        expect(replacedAssetIdKey).not.toBe(baseKey);
+        expect(changedMeaningfulQueryKey).not.toBe(baseKey);
+    });
+
+    it('keeps "保留本地修改" suppressed in single-note mode when image downloads fail with 503 or presigned URLs rotate, and re-alerts on a real cloud update', async () => {
+        const settings = makeSettings({
+            imageMode: 'local',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        const v1 = makeTask({
+            id: 5501,
+            title: '图片503保留测试',
+            note_markdown_content: '## 智能笔记\n\n第一版正文\n\n![配图](https://media.clip2md.cn/assets/5501-a.png?sign=1000-r1-0-aaa)',
+            source_markdown_content: null,
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    { id: 55010, url: 'https://media.clip2md.cn/assets/5501-a.png?sign=1000-r1-0-aaa', status: 'READY' },
+                ],
+            },
+        });
+
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+
+        // Initial sync writes V1 cleanly and localizes the hosted image.
+        const initial = await service.renderToVault(vault as never, v1, 'Clippings', '{{content}}');
+        expect(initial.skipped).toBe(false);
+        expect(initial.localizedAssetCount).toBe(1);
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        const notePath = initial.filepath!;
+
+        // User edits local note.
+        const locallyEdited = `${String(vault.content(notePath))}\n\n## 我的本地重要修改`;
+        await vault.modify(vault.getFileByPath(notePath)!, locallyEdited);
+
+        // Sync #1: Cloud produces V2 (images succeed with 200 OK) -> triggers conflict.
+        requestUrlMock.mockClear();
+        const v2Sign1: SyncTask = {
+            ...v1,
+            note_content_version: 2,
+            note_markdown_content: [
+                '## 智能笔记',
+                '',
+                '第二版云端正文',
+                '',
+                '![配图](https://media.clip2md.cn/assets/5501-b.png?sign=2000-r1-0-bbb)',
+                '![TOS图](https://bucket.tos-cn-beijing.volces.com/assets/5501-tos.png?X-Tos-Date=20261213T010000Z&X-Tos-Expires=3600&X-Tos-Signature=sig-1)',
+            ].join('\n'),
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    { id: 55011, url: 'https://media.clip2md.cn/assets/5501-b.png?sign=2000-r1-0-bbb', status: 'READY' },
+                ],
+            },
+        };
+        const conflict1 = await service.renderToVault(vault as never, v2Sign1, 'Clippings', '{{content}}');
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        expect(conflict1.skipped).toBe(true);
+        expect(conflict1.localEditConflict).toBe(true);
+        const v2Conflict = service.localEditConflict(5501)!;
+        expect(v2Conflict.proposedHash).toBe(await service.computeCloudVersionKey(v2Sign1, 'single', '{{content}}'));
+
+        // User chooses "保留本地修改".
+        service.markPending(5501);
+        expect(service.keepLocalEditConflict(5501, v2Conflict.proposedHash)).toBe(true);
+        expect(service.getKeptLocalConflictVersions()[5501]).toBe(v2Conflict.proposedHash);
+
+        // Sync #2: Exact same cloud version V2, but presigned query params rotated AND image server returns 503!
+        requestUrlMock.mockReset();
+        requestUrlMock.mockResolvedValue({
+            status: 503,
+            headers: {},
+            arrayBuffer: new ArrayBuffer(0),
+        });
+        const v2Rotated: SyncTask = {
+            ...v2Sign1,
+            note_markdown_content: [
+                '## 智能笔记',
+                '',
+                '第二版云端正文',
+                '',
+                '![配图](https://media.clip2md.cn/assets/5501-b.png?sign=3000-r2-0-ccc)',
+                '![TOS图](https://bucket.tos-cn-beijing.volces.com/assets/5501-tos.png?X-Tos-Date=20261213T020000Z&X-Tos-Expires=3600&X-Tos-Signature=sig-2)',
+            ].join('\n'),
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    { id: 55011, url: 'https://media.clip2md.cn/assets/5501-b.png?sign=3000-r2-0-ccc', status: 'READY' },
+                ],
+            },
+        };
+        const retry503 = await service.renderToVault(vault as never, v2Rotated, 'Clippings', '{{content}}');
+        expect(retry503.skipped).toBe(true);
+        expect(retry503.keptLocalModification).toBe(true);
+        expect(retry503.localEditConflict).toBeUndefined();
+        expect(retry503.pendingAssets).toBe(false);
+        expect(retry503.failedAssets).toBe(false);
+        expect(retry503.unlocalizedImages).toBe(false);
+        expect(service.localEditConflict(5501)).toBeUndefined();
+        expect(service.getKeptLocalConflictVersions()[5501]).toBe(v2Conflict.proposedHash);
+        expect(service.getPendingTaskIds()).toEqual([]);
+        expect(vault.content(notePath)).toBe(locallyEdited);
+        expect(requestUrlMock).not.toHaveBeenCalled();
+
+        // Sync #3: Images recover (200 OK) for the exact same cloud version -> STILL stays suppressed!
+        requestUrlMock.mockReset();
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const retry200 = await service.renderToVault(vault as never, v2Sign1, 'Clippings', '{{content}}');
+        expect(retry200.skipped).toBe(true);
+        expect(retry200.keptLocalModification).toBe(true);
+        expect(retry200.localEditConflict).toBeUndefined();
+        expect(service.getKeptLocalConflictVersions()[5501]).toBe(v2Conflict.proposedHash);
+        expect(vault.content(notePath)).toBe(locallyEdited);
+
+        // Sync #4: Genuinely NEW cloud version (replaced image asset identity) -> conflict DOES trigger again!
+        const v3NewAsset: SyncTask = {
+            ...v2Sign1,
+            note_markdown_content: v2Sign1.note_markdown_content!.replace('5501-b.png', '5501-c.png'),
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    { id: 55012, url: 'https://media.clip2md.cn/assets/5501-c.png?sign=4000-r3-0-ddd', status: 'READY' },
+                ],
+            },
+        };
+        const conflictV3 = await service.renderToVault(vault as never, v3NewAsset, 'Clippings', '{{content}}');
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        expect(conflictV3.skipped).toBe(true);
+        expect(conflictV3.localEditConflict).toBe(true);
+        expect(conflictV3.keptLocalModification).toBeUndefined();
+        expect(service.getKeptLocalConflictVersions()[5501]).toBeUndefined();
+        expect(service.localEditConflict(5501)?.proposedHash).not.toBe(v2Conflict.proposedHash);
+    });
+
+    it('keeps "保留本地修改" suppressed even if the initial conflict sync itself hit 503 and a later sync succeeds with 200 OK', async () => {
+        const settings = makeSettings({
+            imageMode: 'local',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        const v1 = makeTask({
+            id: 5502,
+            title: '首次冲突503测试',
+            note_markdown_content: '## 智能笔记\n\n第一版正文',
+            source_markdown_content: null,
+        });
+        const first = await service.renderToVault(vault as never, v1, 'Clippings', '{{content}}');
+        const notePath = first.filepath!;
+        const locallyEdited = `${String(vault.content(notePath))}\n\n本地批注`;
+        await vault.modify(vault.getFileByPath(notePath)!, locallyEdited);
+
+        const v2: SyncTask = {
+            ...v1,
+            note_content_version: 2,
+            note_markdown_content: '## 智能笔记\n\n第二版含图\n\n![图](https://media.clip2md.cn/assets/5502.png?sign=100-aaa)',
+        };
+
+        // Sync #1 hits 503 during image download -> conflict modal opens with stable cloudVersionKey!
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const conflictOn503 = await service.renderToVault(vault as never, v2, 'Clippings', '{{content}}');
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        expect(conflictOn503.localEditConflict).toBe(true);
+        expect(conflictOn503.pendingAssets).toBe(true);
+        const hashFrom503 = service.localEditConflict(5502)!.proposedHash;
+        expect(hashFrom503).toBe(await service.computeCloudVersionKey(v2, 'single', '{{content}}'));
+
+        // User chooses "保留本地修改".
+        expect(service.keepLocalEditConflict(5502, hashFrom503)).toBe(true);
+
+        // Sync #2 succeeds with 200 OK and rotated sign -> STILL stays suppressed!
+        requestUrlMock.mockReset();
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const v2Rotated: SyncTask = {
+            ...v2,
+            note_markdown_content: '## 智能笔记\n\n第二版含图\n\n![图](https://media.clip2md.cn/assets/5502.png?sign=200-bbb)',
+        };
+        const retry = await service.renderToVault(vault as never, v2Rotated, 'Clippings', '{{content}}');
+        expect(retry.skipped).toBe(true);
+        expect(retry.keptLocalModification).toBe(true);
+        expect(retry.localEditConflict).toBeUndefined();
+        expect(retry.pendingAssets).toBe(false);
+        expect(service.getKeptLocalConflictVersions()[5502]).toBe(hashFrom503);
+        expect(vault.content(notePath)).toBe(locallyEdited);
+    });
+
+    it('keeps "保留本地修改" suppressed in daily-merge mode across transient image 503 and rotated presigned URLs, and re-alerts on a genuinely new cloud version', async () => {
+        const settings = makeSettings({
+            imageMode: 'local',
+            mergeMode: 'daily',
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        const dailyV1 = makeTask({
+            id: 5503,
+            content_source: 'wechat',
+            title: '按日图片503测试',
+            note_markdown_content: '## 智能笔记\n\n按日初版\n\n![图](https://media.clip2md.cn/assets/5503-a.png?sign=100-aaa)',
+            source_markdown_content: null,
+        });
+
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const first = await service.renderToVault(vault as never, dailyV1, 'Clippings', '{{content}}');
+        expect(first.localizedAssetCount).toBe(1);
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        const dailyPath = first.filepath!;
+        const editedDaily = String(vault.content(dailyPath)).replace('按日初版', '按日初版（本地编辑）');
+        await vault.modify(vault.getFileByPath(dailyPath)!, editedDaily);
+
+        // Sync #1: Cloud updates to V2 (image download 200 OK) -> conflict triggers.
+        requestUrlMock.mockClear();
+        const dailyV2: SyncTask = {
+            ...dailyV1,
+            note_content_version: 2,
+            note_markdown_content: '## 智能笔记\n\n按日云端第二版\n\n![图](https://media.clip2md.cn/assets/5503-b.png?sign=200-bbb)',
+        };
+        const conflictV2 = await service.renderToVault(vault as never, dailyV2, 'Clippings', '{{content}}');
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        expect(conflictV2.localEditConflict).toBe(true);
+        const dailyV2Hash = service.localEditConflict(5503)!.proposedHash;
+        expect(dailyV2Hash).toBe(await service.computeCloudVersionKey(dailyV2, 'daily', '{{content}}'));
+
+        // User chooses "保留本地修改".
+        expect(service.keepLocalEditConflict(5503, dailyV2Hash)).toBe(true);
+
+        // Sync #2: Same cloud version V2 with rotated sign + transient 503 image error!
+        requestUrlMock.mockReset();
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const dailyV2Rotated: SyncTask = {
+            ...dailyV2,
+            note_markdown_content: '## 智能笔记\n\n按日云端第二版\n\n![图](https://media.clip2md.cn/assets/5503-b.png?sign=300-ccc)',
+        };
+        const retry503 = await service.renderToVault(vault as never, dailyV2Rotated, 'Clippings', '{{content}}');
+        expect(retry503.skipped).toBe(true);
+        expect(retry503.keptLocalModification).toBe(true);
+        expect(retry503.localEditConflict).toBeUndefined();
+        expect(retry503.pendingAssets).toBe(false);
+        expect(retry503.failedAssets).toBe(false);
+        expect(retry503.unlocalizedImages).toBe(false);
+        expect(service.getKeptLocalConflictVersions()[5503]).toBe(dailyV2Hash);
+        expect(vault.content(dailyPath)).toBe(editedDaily);
+        expect(requestUrlMock).not.toHaveBeenCalled();
+
+        // Sync #3: Images recover (200 OK) for same cloud version -> STILL suppressed!
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const retry200 = await service.renderToVault(vault as never, dailyV2, 'Clippings', '{{content}}');
+        expect(retry200.skipped).toBe(true);
+        expect(retry200.keptLocalModification).toBe(true);
+        expect(retry200.localEditConflict).toBeUndefined();
+        expect(service.getKeptLocalConflictVersions()[5503]).toBe(dailyV2Hash);
+
+        // Sync #4: Genuinely new cloud version V3 -> conflict DOES re-trigger!
+        const dailyV3: SyncTask = {
+            ...dailyV2,
+            note_content_version: 3,
+            note_markdown_content: '## 智能笔记\n\n按日云端第三版\n\n![图](https://media.clip2md.cn/assets/5503-b.png?sign=400-ddd)',
+        };
+        const conflictV3 = await service.renderToVault(vault as never, dailyV3, 'Clippings', '{{content}}');
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        expect(conflictV3.skipped).toBe(true);
+        expect(conflictV3.localEditConflict).toBe(true);
+        expect(conflictV3.keptLocalModification).toBeUndefined();
+        expect(service.getKeptLocalConflictVersions()[5503]).toBeUndefined();
+        expect(service.localEditConflict(5503)?.proposedHash).not.toBe(dailyV2Hash);
+    });
+
+    it('applies authorized single-note replacement on first follow-up when 503 image download recovers to 200 OK, while still guarding local and cloud changes', async () => {
+        const settings = makeSettings({
+            imageMode: 'local',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        const v1 = makeTask({
+            id: 5504,
+            title: '确认覆盖图片恢复测试',
+            note_markdown_content: '## 智能笔记\n\n第一版正文',
+            source_markdown_content: null,
+        });
+        const first = await service.renderToVault(vault as never, v1, 'Clippings', '{{content}}');
+        const notePath = first.filepath!;
+        const locallyEdited = `${String(vault.content(notePath))}\n\n## 本地手写笔记`;
+        await vault.modify(vault.getFileByPath(notePath)!, locallyEdited);
+
+        const v2Sign1: SyncTask = {
+            ...v1,
+            note_content_version: 2,
+            note_markdown_content: '## 智能笔记\n\n云端第二版正文\n\n![配图](https://media.clip2md.cn/assets/5504-v2.png?sign=100-aaa)',
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    { id: 55041, url: 'https://media.clip2md.cn/assets/5504-v2.png?sign=100-aaa', status: 'READY' },
+                ],
+            },
+        };
+        const v2Rotated: SyncTask = {
+            ...v2Sign1,
+            note_markdown_content: '## 智能笔记\n\n云端第二版正文\n\n![配图](https://media.clip2md.cn/assets/5504-v2.png?sign=200-bbb)',
+            ack_scope: {
+                version: 2,
+                content_mode: 'full',
+                image_mode: 'local',
+                required_assets: [
+                    { id: 55041, url: 'https://media.clip2md.cn/assets/5504-v2.png?sign=200-bbb', status: 'READY' },
+                ],
+            },
+        };
+
+        // Sync #1: Image download transiently fails with 503 -> local-edit conflict records stable proposedHash.
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const conflict503 = await service.renderToVault(vault as never, v2Sign1, 'Clippings', '{{content}}');
+        expect(conflict503.skipped).toBe(true);
+        expect(conflict503.localEditConflict).toBe(true);
+        expect(conflict503.pendingAssets).toBe(true);
+        const conflict = service.localEditConflict(5504)!;
+        expect(conflict.proposed).toContain('图片仍在处理中');
+        expect(conflict.proposed).not.toContain('.png)');
+        expect(conflict.proposedHash).toBe(await service.computeCloudVersionKey(v2Sign1, 'single', '{{content}}'));
+
+        // Guard 1 (local edit after confirm): modifying local file again MUST reject authorization and re-prompt.
+        service.authorizeNoteReplacement(5504, conflict.before, conflict.proposed, conflict.proposedHash);
+        const locallyEditedAgain = `${locallyEdited}\n\n确认后又追加的本地修改`;
+        await vault.modify(vault.getFileByPath(notePath)!, locallyEditedAgain);
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const blockedByLocalEdit = await service.renderToVault(vault as never, v2Rotated, 'Clippings', '{{content}}');
+        expect(blockedByLocalEdit.skipped).toBe(true);
+        expect(blockedByLocalEdit.localEditConflict).toBe(true);
+        expect(vault.content(notePath)).toBe(locallyEditedAgain);
+        expect(service.localEditConflict(5504)?.before).toBe(locallyEditedAgain);
+
+        // Guard 2 (genuine cloud edit after confirm): cloud V3 MUST reject V2 authorization and re-prompt.
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const conflictAgain503 = await service.renderToVault(vault as never, v2Sign1, 'Clippings', '{{content}}');
+        expect(conflictAgain503.localEditConflict).toBe(true);
+        const refreshedConflict = service.localEditConflict(5504)!;
+        service.authorizeNoteReplacement(
+            5504,
+            refreshedConflict.before,
+            refreshedConflict.proposed,
+            refreshedConflict.proposedHash,
+        );
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const v3Changed: SyncTask = {
+            ...v2Rotated,
+            note_content_version: 3,
+            note_markdown_content: '## 智能笔记\n\n云端第三版未预览正文\n\n![配图](https://media.clip2md.cn/assets/5504-v2.png?sign=300-ccc)',
+        };
+        const blockedByCloudEdit = await service.renderToVault(vault as never, v3Changed, 'Clippings', '{{content}}');
+        expect(blockedByCloudEdit.skipped).toBe(true);
+        expect(blockedByCloudEdit.localEditConflict).toBe(true);
+        expect(vault.content(notePath)).toBe(locallyEditedAgain);
+        expect(service.localEditConflict(5504)?.proposed).toContain('云端第三版未预览正文');
+
+        // Happy path: Sync #1 hits 503 -> confirm with proposedHash -> Sync #2 gets same V2 (rotated sign) + 200 OK -> applies cleanly!
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const finalConflict503 = await service.renderToVault(vault as never, v2Sign1, 'Clippings', '{{content}}');
+        expect(finalConflict503.localEditConflict).toBe(true);
+        const approvedConflict = service.localEditConflict(5504)!;
+        service.authorizeNoteReplacement(
+            5504,
+            approvedConflict.before,
+            approvedConflict.proposed,
+            approvedConflict.proposedHash,
+        );
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const applied = await service.renderToVault(vault as never, v2Rotated, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(applied.localEditConflict).toBeUndefined();
+        expect(applied.pendingAssets).toBe(false);
+        expect(applied.localizedAssetCount).toBe(1);
+        expect(service.localEditConflict(5504)).toBeUndefined();
+        const finalText = String(vault.content(notePath));
+        expect(finalText).toContain('云端第二版正文');
+        expect(finalText).toMatch(/!\[配图\]\([^\n]+\.png\)/);
+        expect(finalText).not.toContain('图片仍在处理中');
+        const backups = vault.paths()
+            .filter(p => p.startsWith('.clip2md-note-backups/5504-'))
+            .map(p => vault.content(p));
+        expect(backups).toContain(locallyEditedAgain);
+    });
+
+    it('applies authorized broken-YAML and duplicate-copy replacements across 503 -> 200 OK image recovery using proposedHash', async () => {
+        const settings = makeSettings({
+            imageMode: 'local',
+            filenameTemplate: '{{title}}',
+            frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        // 1) Broken YAML branch
+        const yamlTaskV1 = makeTask({
+            id: 5505,
+            title: 'YAML图片恢复测试',
+            note_markdown_content: '## 智能笔记\n\n初始正文',
+            source_markdown_content: null,
+        });
+        const yamlFirst = await service.renderToVault(vault as never, yamlTaskV1, 'Clippings', '{{content}}');
+        const brokenNote = '---\ntitle: [broken\n---\n\n本地损坏 YAML 正文\n<!-- biji-task-id:5505 -->';
+        await vault.modify(vault.getFileByPath(yamlFirst.filepath!)!, brokenNote);
+
+        const yamlV2Sign1: SyncTask = {
+            ...yamlTaskV1,
+            note_content_version: 2,
+            note_markdown_content: '## 智能笔记\n\nYAML 修复后正文\n\n![图](https://media.clip2md.cn/assets/5505.png?sign=10-a)',
+        };
+        const yamlV2Rotated: SyncTask = {
+            ...yamlV2Sign1,
+            note_markdown_content: '## 智能笔记\n\nYAML 修复后正文\n\n![图](https://media.clip2md.cn/assets/5505.png?sign=20-b)',
+        };
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const yamlConflictRun = await service.renderToVault(vault as never, yamlV2Sign1, 'Clippings', '{{content}}');
+        expect(yamlConflictRun.localEditConflict).toBe(true);
+        const yamlConflict = service.localEditConflict(5505)!;
+        service.authorizeNoteReplacement(5505, yamlConflict.before, yamlConflict.proposed, yamlConflict.proposedHash);
+
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const yamlApplied = await service.renderToVault(vault as never, yamlV2Rotated, 'Clippings', '{{content}}');
+        expect(yamlApplied.skipped).toBe(false);
+        expect(yamlApplied.localEditConflict).toBeUndefined();
+        expect(String(vault.content(yamlFirst.filepath!))).toContain('YAML 修复后正文');
+        expect(String(vault.content(yamlFirst.filepath!))).toMatch(/!\[图\]\([^\n]+\.png\)/);
+
+        // 2) Duplicate-copy merge branch
+        const dupV1 = makeTask({
+            id: 5506,
+            title: '副本原名',
+            note_markdown_content: '## 智能笔记\n\n初始副本正文',
+            source_markdown_content: null,
+        });
+        const dupFirst = await service.renderToVault(vault as never, dupV1, 'Clippings', '{{content}}');
+        const dupOriginal = String(vault.content(dupFirst.filepath!));
+        await vault.create('Clippings/副本新名.md', dupOriginal);
+        await vault.modify(vault.getFileByPath('Clippings/副本原名.md')!, `${dupOriginal}\n\n原稿批注`);
+
+        const dupV2Sign1: SyncTask = {
+            ...dupV1,
+            title: '副本新名',
+            note_content_version: 2,
+            note_markdown_content: '## 智能笔记\n\n副本云端新正文\n\n![副本图](https://media.clip2md.cn/assets/5506.png?sign=10-a)',
+        };
+        const dupV2Rotated: SyncTask = {
+            ...dupV2Sign1,
+            note_markdown_content: '## 智能笔记\n\n副本云端新正文\n\n![副本图](https://media.clip2md.cn/assets/5506.png?sign=20-b)',
+        };
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const dupConflictRun = await service.renderToVault(vault as never, dupV2Sign1, 'Clippings', '{{content}}');
+        expect(dupConflictRun.localEditConflict).toBe(true);
+        const dupConflict = service.localEditConflict(5506)!;
+        service.authorizeNoteReplacement(5506, dupConflict.before, dupConflict.proposed, dupConflict.proposedHash);
+
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const dupApplied = await service.renderToVault(vault as never, dupV2Rotated, 'Clippings', '{{content}}');
+        expect(dupApplied.skipped).toBe(false);
+        expect(dupApplied.localEditConflict).toBeUndefined();
+        expect(dupApplied.filepath).toBe('Clippings/副本新名.md');
+        expect(String(vault.content('Clippings/副本新名.md'))).toContain('副本云端新正文');
+        expect(String(vault.content('Clippings/副本新名.md'))).toMatch(/!\[副本图\]\([^\n]+\.png\)/);
+    });
+
+    it('applies authorized daily-merge replacement on first follow-up when 503 image download recovers to 200 OK, while still guarding local and cloud changes', async () => {
+        const settings = makeSettings({
+            imageMode: 'local',
+            mergeMode: 'daily',
+        });
+        const service = new SyncService(settings);
+        const vault = new FakeVault();
+
+        const dailyV1 = makeTask({
+            id: 5507,
+            content_source: 'wechat',
+            title: '按日确认覆盖恢复测试',
+            note_markdown_content: '## 智能笔记\n\n按日初版正文',
+            source_markdown_content: null,
+        });
+        const first = await service.renderToVault(vault as never, dailyV1, 'Clippings', '{{content}}');
+        const dailyPath = first.filepath!;
+        const editedDaily = String(vault.content(dailyPath)).replace('按日初版正文', '按日初版正文（本地已改）');
+        await vault.modify(vault.getFileByPath(dailyPath)!, editedDaily);
+
+        const dailyV2Sign1: SyncTask = {
+            ...dailyV1,
+            note_content_version: 2,
+            note_markdown_content: '## 智能笔记\n\n按日云端第二版\n\n![按日图](https://media.clip2md.cn/assets/5507-v2.png?sign=100-aaa)',
+        };
+        const dailyV2Rotated: SyncTask = {
+            ...dailyV2Sign1,
+            note_markdown_content: '## 智能笔记\n\n按日云端第二版\n\n![按日图](https://media.clip2md.cn/assets/5507-v2.png?sign=200-bbb)',
+        };
+
+        // Sync #1: 503 during image download -> conflict recorded with stable proposedHash.
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const conflict503 = await service.renderToVault(vault as never, dailyV2Sign1, 'Clippings', '{{content}}');
+        expect(conflict503.skipped).toBe(true);
+        expect(conflict503.localEditConflict).toBe(true);
+        const dailyConflict = service.localEditConflict(5507)!;
+        expect(dailyConflict.mode).toBe('daily');
+        expect(dailyConflict.proposed).toContain('图片仍在处理中');
+        expect(dailyConflict.proposedHash).toBe(await service.computeCloudVersionKey(dailyV2Sign1, 'daily', '{{content}}'));
+
+        // Guard 1 (local edit after confirm): editing daily block again MUST re-prompt.
+        service.authorizeNoteReplacement(5507, dailyConflict.before, dailyConflict.proposed, dailyConflict.proposedHash);
+        const editedDailyAgain = editedDaily.replace('本地已改', '本地二次修改');
+        await vault.modify(vault.getFileByPath(dailyPath)!, editedDailyAgain);
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const blockedByLocal = await service.renderToVault(vault as never, dailyV2Rotated, 'Clippings', '{{content}}');
+        expect(blockedByLocal.skipped).toBe(true);
+        expect(blockedByLocal.localEditConflict).toBe(true);
+        expect(vault.content(dailyPath)).toBe(editedDailyAgain);
+
+        // Guard 2 (genuine cloud edit after confirm): cloud V3 MUST reject V2 authorization.
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        await service.renderToVault(vault as never, dailyV2Sign1, 'Clippings', '{{content}}');
+        const refreshed = service.localEditConflict(5507)!;
+        service.authorizeNoteReplacement(5507, refreshed.before, refreshed.proposed, refreshed.proposedHash);
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const dailyV3: SyncTask = {
+            ...dailyV2Rotated,
+            note_content_version: 3,
+            note_markdown_content: '## 智能笔记\n\n按日云端第三版未预览\n\n![按日图](https://media.clip2md.cn/assets/5507-v2.png?sign=300-ccc)',
+        };
+        const blockedByCloud = await service.renderToVault(vault as never, dailyV3, 'Clippings', '{{content}}');
+        expect(blockedByCloud.skipped).toBe(true);
+        expect(blockedByCloud.localEditConflict).toBe(true);
+        expect(vault.content(dailyPath)).toBe(editedDailyAgain);
+        expect(service.localEditConflict(5507)?.proposed).toContain('按日云端第三版未预览');
+
+        // Happy path: 503 conflict -> confirm with proposedHash -> 200 OK follow-up with rotated sign -> applies cleanly!
+        requestUrlMock.mockResolvedValue({ status: 503, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+        const readyConflictRun = await service.renderToVault(vault as never, dailyV2Sign1, 'Clippings', '{{content}}');
+        expect(readyConflictRun.localEditConflict).toBe(true);
+        const approvedDaily = service.localEditConflict(5507)!;
+        service.authorizeNoteReplacement(5507, approvedDaily.before, approvedDaily.proposed, approvedDaily.proposedHash);
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const applied = await service.renderToVault(vault as never, dailyV2Rotated, 'Clippings', '{{content}}');
+        expect(applied.skipped).toBe(false);
+        expect(applied.localEditConflict).toBeUndefined();
+        expect(applied.pendingAssets).toBe(false);
+        expect(applied.localizedAssetCount).toBe(1);
+        expect(service.localEditConflict(5507)).toBeUndefined();
+        const finalDaily = String(vault.content(dailyPath));
+        expect(finalDaily).toContain('按日云端第二版');
+        expect(finalDaily).toMatch(/!\[按日图\]\([^\n]+\.png\)/);
+        expect(finalDaily).not.toContain('图片仍在处理中');
+        const backups = vault.paths()
+            .filter(p => p.startsWith('.clip2md-note-backups/5507-'))
+            .map(p => vault.content(p));
+        expect(backups).toContain(editedDailyAgain);
+    });
 });

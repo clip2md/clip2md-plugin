@@ -35,6 +35,14 @@ describe('bounded detailed diagnostics', () => {
     expect(errorDetail(cyclic)?.cause).toBeUndefined();
     expect(redact('at app://x/.obsidian/plugins/clipmd/main.js:1:123')).toContain('clipmd/main.js:1:123');
     expect(redact('write failed Notes/私人笔记.md and Command failed: ffmpeg --private-option')).not.toMatch(/私人笔记|--private-option/);
+    expect(redact('原站媒体返回 HTTP 403（text/html），未取得完整媒体')).toBe('原站媒体返回 HTTP 403（text/html），未取得完整媒体');
+    expect(redact('原站媒体返回 HTTP 503（text/plain; charset=UTF-8），未取得完整媒体')).toBe('原站媒体返回 HTTP 503（text/plain; charset=UTF-8），未取得完整媒体');
+    expect(redact('写入失败（Notes/私人笔记.md），以及 text/secret.md 和 video/private.mp4')).toBe('写入失败（[path]），以及 [path] 和 [path]');
+    logger.log('queue.failed', { taskId: 48991 }, 'error', undefined, Object.assign(new Error('原站媒体返回 HTTP 403（text/html），未取得完整媒体'), { status: 403 }));
+    await logger.flush();
+    const httpEntry = readLog(files.get(logger.path)!).entries.at(-1)!;
+    expect(httpEntry.fields.httpStatus).toBe(403);
+    expect(httpEntry.details?.message).toBe('原站媒体返回 HTTP 403（text/html），未取得完整媒体');
     logger.stop();
   });
   it('batches ordinary logs and flushes immediately after errors', async () => {

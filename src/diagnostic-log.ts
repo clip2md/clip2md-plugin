@@ -33,7 +33,14 @@ export function redact(text: string, limit = 2048): string {
     })
     .replace(/(?:[A-Za-z]:[\\/]|\/(?:Users|home|private|tmp|var|Volumes)\/)[^\r\n)]+/g, "[path]")
     // Start only at token boundaries so a long non-match is scanned once.
-    .replace(/(?<![^\s"'()<>:=\\/])(?:[^\s"'()<>:=\\/]+[\\/])+[^\s"'()<>,;]*/g, value => /^clipmd(?:-desktop-tools)?\/main\.js:\d+:\d+$/.test(value) ? value : "[path]")
+    .replace(
+      /(?<![^\s"'()<>:=\\/（）【】，。；：])(?:[^\s"'()<>:=\\/（）【】，。；：]+[\\/])+[^\s"'()<>,;（）【】，。；：]*/g,
+      value =>
+        /^clipmd(?:-desktop-tools)?\/main\.js:\d+:\d+$/.test(value) ||
+        /^(?:text\/(?:html|plain|xml|css|javascript|csv|event-stream)|application\/(?:json|octet-stream|xml|xhtml\+xml|javascript|pdf|problem\+json|x-www-form-urlencoded)|(?:video|audio)\/(?:mp4|webm|mpeg|ogg|aac|wav|flac|x-flv|mp2t)|image\/(?:png|jpeg|jpg|webp|gif|svg\+xml|avif|bmp|x-icon))$/i.test(value)
+          ? value
+          : "[path]",
+    )
     .replace(/(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[email]"), limit);
 }
 export function errorDetail(error: unknown, depth = 0, seen = new Set<unknown>()): ErrorDetail | undefined {

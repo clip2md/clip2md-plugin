@@ -114,6 +114,7 @@ export interface LocalEditConflict {
     filepath: string;
     before: string;
     proposed: string;
+    proposedHash: string;
     mode: 'single' | 'daily';
 }
 
@@ -121,6 +122,7 @@ export interface SyncResult {
     desktopConflict?: boolean;
     subscriptionConflict?: boolean;
     localEditConflict?: boolean;
+    keptLocalModification?: boolean;
     filepath: string | null;
     skipped: boolean;
     reason?: string;
@@ -629,6 +631,155 @@ function apiAssetId(remoteUrl: string): number | null {
     } catch { return null; }
 }
 
+const TRANSIENT_URL_QUERY_PREFIXES = [
+    'x-tos-',
+    'x-amz-',
+    'x-goog-',
+    'x-cos-',
+];
+
+const TRANSIENT_URL_QUERY_KEYS = new Set([
+    'sign',
+    'sig',
+    'signature',
+    'expires',
+    'expire',
+    'exp',
+    'token',
+    'auth_key',
+    'authkey',
+    'security-token',
+    'security_token',
+    'ossaccesskeyid',
+    'awsaccesskeyid',
+    'googleaccessid',
+    'accesskeyid',
+    'x-signature',
+    'x-expires',
+    'x-token',
+    'x-oss-signature',
+    'x-oss-signature-version',
+    'x-oss-credential',
+    'x-oss-date',
+    'x-oss-expires',
+    'x-oss-additional-headers',
+    'x-oss-security-token',
+    'q-sign-algorithm',
+    'q-ak',
+    'q-sign-time',
+    'q-key-time',
+    'q-header-list',
+    'q-url-param-list',
+    'q-signature',
+    'timestamp',
+    'nonce',
+]);
+
+function isTransientSigningQueryParam(key: string): boolean {
+    const lower = key.toLowerCase();
+    if (TRANSIENT_URL_QUERY_KEYS.has(lower)) return true;
+    return TRANSIENT_URL_QUERY_PREFIXES.some(prefix => lower.startsWith(prefix));
+}
+
+function canonicalizeCloudUrl(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return '';
+    const assetId = apiAssetId(trimmed);
+    if (assetId !== null) {
+        return `/api/v1/assets/${assetId}`;
+    }
+    if (isManagedImageUrl(trimmed)) {
+        return stableImageIdentity(trimmed);
+    }
+    if (!/^(?:https?:\/\/|\/\/)/i.test(trimmed)) {
+        return trimmed;
+    }
+    try {
+        const parsed = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed);
+        const keptParams: Array<[string, string]> = [];
+        for (const [key, value] of parsed.searchParams.entries()) {
+            if (!isTransientSigningQueryParam(key)) {
+                keptParams.push([key, value]);
+            }
+        }
+        keptParams.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+        const nextSearch = new URLSearchParams(keptParams).toString();
+        return `${parsed.origin}${parsed.pathname}${nextSearch ? `?${nextSearch}` : ''}${parsed.hash}`;
+    } catch {
+        return trimmed;
+    }
+}
+
+function canonicalizeCloudMarkdown(markdown: string | null | undefined): string {
+    if (!markdown) return '';
+    let result = markdown.replace(markdownImagePattern(), (whole: string) => {
+        const parsed = parseMarkdownImage(whole);
+        if (!parsed) return whole;
+        const canonicalUrl = canonicalizeCloudUrl(parsed.remoteUrl);
+        if (canonicalUrl === parsed.remoteUrl) return whole;
+        const formatted = /\s/.test(canonicalUrl) ? `<${canonicalUrl}>` : canonicalUrl;
+        return `![${parsed.altText}](${formatted}${parsed.suffix})`;
+    });
+    result = result.replace(/<img\b[^>]*>/gi, (tag: string) =>
+        tag.replace(
+            /(\bsrc\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i,
+            (attrWhole: string, prefix: string, doubleQuoted?: string, singleQuoted?: string, unquoted?: string) => {
+                const rawAttr = doubleQuoted ?? singleQuoted ?? unquoted ?? '';
+                const decodedUrl = rawAttr.replace(/&amp;/gi, '&');
+                const canonicalUrl = canonicalizeCloudUrl(decodedUrl);
+                if (canonicalUrl === rawAttr) return attrWhole;
+                if (doubleQuoted !== undefined) return `${prefix}"${canonicalUrl}"`;
+                if (singleQuoted !== undefined) return `${prefix}'${canonicalUrl}'`;
+                return `${prefix}${canonicalUrl}`;
+            },
+        ),
+    );
+    result = result.replace(
+        /^( {0,3}\[[^\]]+\]:[ \t]*)(<[^>\n]+>|\S+)/gm,
+        (whole: string, prefix: string, dest: string) => {
+            const unwrapped = dest.replace(/^<|>$/g, '');
+            const canonicalUrl = canonicalizeCloudUrl(unwrapped);
+            if (canonicalUrl === unwrapped) return whole;
+            const formatted = dest.startsWith('<') && dest.endsWith('>') ? `<${canonicalUrl}>` : canonicalUrl;
+            return `${prefix}${formatted}`;
+        },
+    );
+    result = result.replace(
+        /(?:(?:https?:)?\/\/[^\s<>"')\]]+|\/api\/v1\/assets\/\d+(?:\?[^\s<>"')\]]*)?)/gi,
+        (candidate: string) => {
+            if (apiAssetId(candidate) !== null || isManagedImageUrl(candidate)) {
+                return canonicalizeCloudUrl(candidate);
+            }
+            return candidate;
+        },
+    );
+    return result;
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+    if (value === null || value === undefined) return null;
+    if (Array.isArray(value)) {
+        return value.map(item => canonicalizeJsonValue(item));
+    }
+    if (isRecord(value)) {
+        const sorted: Record<string, unknown> = {};
+        for (const key of Object.keys(value).sort()) {
+            const entry = value[key];
+            if (entry !== undefined) {
+                sorted[key] = canonicalizeJsonValue(entry);
+            }
+        }
+        return sorted;
+    }
+    return value;
+}
+
+function canonicalizeRecord(record: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+    if (!record) return null;
+    const sorted = canonicalizeJsonValue(record) as Record<string, unknown>;
+    return Object.keys(sorted).length > 0 ? sorted : null;
+}
+
 function hasHostedMediaReference(markdown: string): boolean {
     return [...markdown.matchAll(/(?:https?:)?\/\/[^\s<>"')\]]+/gi)].some(match => isManagedImageUrl(match[0]));
 }
@@ -670,6 +821,7 @@ export class SyncService {
     logger?: LocalLogger;
     operation?: string;
     private settings: BijiSyncSettings;
+    private lastApiKey: string;
     private filterSignature: string;
     private fileManager: FileManager | null;
     private cursor: string | null = null;
@@ -681,8 +833,9 @@ export class SyncService {
     private archiveCollisions = new Set<number>();
     private legacyProofs: Record<string, { filepath: string; contentHash: string }> = {};
     private noteContentProofs: NoteContentProofMap = {};
+    private keptLocalConflictVersions: Record<number, string> = {};
     private localEditConflicts = new Map<number, LocalEditConflict>();
-    private noteReplacement = new Map<number, { before: string; proposed?: string }>();
+    private noteReplacement = new Map<number, { before: string; proposed?: string; proposedHash?: string }>();
     private desktopCatchupDone = false;
     async refreshLocalRetryTasks(): Promise<void> {
         if(this.desktopCatchupDone || !this.settings.apiKey)return;
@@ -706,12 +859,63 @@ export class SyncService {
     authorizeSubscriptionReplacement(taskId: number, content: string) { this.subscriptionReplacement.set(taskId, content); }
 
     localEditConflict(taskId: number): LocalEditConflict | undefined { return this.localEditConflicts.get(taskId); }
-    authorizeNoteReplacement(taskId: number, expectedBefore: string, expectedProposed?: string) {
-        this.noteReplacement.set(taskId, { before: expectedBefore, proposed: expectedProposed });
+    authorizeNoteReplacement(
+        taskId: number,
+        expectedBefore: string,
+        expectedProposed?: string,
+        expectedProposedHash?: string,
+    ) {
+        delete this.keptLocalConflictVersions[taskId];
+        this.noteReplacement.set(taskId, {
+            before: expectedBefore,
+            proposed: expectedProposed,
+            proposedHash: expectedProposedHash,
+        });
+    }
+    private matchesAuthorizedProposed(
+        authorized: { before: string; proposed?: string; proposedHash?: string },
+        candidate: string,
+        proposedHash: string,
+    ): boolean {
+        if (authorized.proposedHash !== undefined) {
+            return proposedHash === authorized.proposedHash;
+        }
+        return authorized.proposed === undefined || candidate === authorized.proposed;
     }
     clearLocalEditConflict(taskId: number) {
         this.localEditConflicts.delete(taskId);
         this.noteReplacement.delete(taskId);
+    }
+    keepLocalEditConflict(taskId: number, proposedHash?: string): boolean {
+        const current = this.localEditConflicts.get(taskId);
+        if (proposedHash && current && current.proposedHash !== proposedHash) {
+            return false;
+        }
+        const hash = proposedHash ?? current?.proposedHash;
+        if (hash) {
+            this.keptLocalConflictVersions[taskId] = hash;
+        }
+        this.clearLocalEditConflict(taskId);
+        this.removePending(taskId);
+        return true;
+    }
+    getKeptLocalConflictVersions(): Record<number, string> {
+        return { ...this.keptLocalConflictVersions };
+    }
+    setKeptLocalConflictVersions(versions: Record<number, string> | null | undefined) {
+        const normalized: Record<number, string> = {};
+        if (versions && typeof versions === 'object' && !Array.isArray(versions)) {
+            for (const [key, value] of Object.entries(versions)) {
+                const id = Number(key);
+                if (Number.isSafeInteger(id) && id > 0 && typeof value === 'string' && value.length > 0) {
+                    normalized[id] = value;
+                }
+            }
+        }
+        this.keptLocalConflictVersions = normalized;
+    }
+    clearKeptLocalConflict(taskId: number) {
+        delete this.keptLocalConflictVersions[taskId];
     }
 
     loadNoteContentProofs(proofs: NoteContentProofMap) {
@@ -729,12 +933,19 @@ export class SyncService {
 
     constructor(settings: BijiSyncSettings, fileManager?: FileManager) {
         this.settings = settings;
+        this.lastApiKey = settings.apiKey;
         this.filterSignature = localFilterSignature(settings);
         this.fileManager = fileManager || null;
     }
 
     updateSettings(settings: BijiSyncSettings) {
-        if(this.settings.apiKey!==settings.apiKey)this.desktopCatchupDone=false;
+        if (this.lastApiKey !== settings.apiKey) {
+            this.lastApiKey = settings.apiKey;
+            this.desktopCatchupDone = false;
+            this.keptLocalConflictVersions = {};
+            this.localEditConflicts.clear();
+            this.noteReplacement.clear();
+        }
         const nextFilterSignature = localFilterSignature(settings);
         if (this.filterSignature !== nextFilterSignature) {
             this.filterSignature = nextFilterSignature;
@@ -1027,12 +1238,230 @@ export class SyncService {
         return proofs.some(proof => proof.contentHash === rawHash);
     }
 
+    async computeCloudVersionKey(
+        task: SyncTask,
+        mode: 'single' | 'daily' = this.shouldMergeDaily(task) ? 'daily' : 'single',
+        template = this.settings.template,
+    ): Promise<string> {
+        const canonicalRequiredAssets = Array.isArray(task.ack_scope?.required_assets)
+            ? [...task.ack_scope.required_assets]
+                .map(asset => ({
+                    id: asset.id,
+                    url: canonicalizeCloudUrl(asset.url),
+                    original_url: asset.original_url ? canonicalizeCloudUrl(asset.original_url) : null,
+                    status: asset.status,
+                }))
+                .sort((a, b) => a.id - b.id || a.url.localeCompare(b.url))
+            : [];
+        const canonicalHighlights = Array.isArray(task.highlights) && task.highlights.length > 0
+            ? task.highlights.map(item => ({
+                section: item.section ?? null,
+                quote_text: item.quote_text,
+                note_text: item.note_text ?? null,
+                color: item.color ?? null,
+            }))
+            : [];
+        const payload = {
+            schema: 'cloud-version-v1',
+            mode,
+            settings: {
+                syncContentMode: this.settings.syncContentMode,
+                syncContentOrder: this.settings.syncContentOrder,
+                imageMode: this.settings.imageMode,
+                titleMode: this.settings.titleMode,
+                customTitleTemplate: this.settings.customTitleTemplate || '',
+                filenameDateFormat: this.settings.filenameDateFormat || 'yyyy-MM-dd',
+                template,
+                frontmatterTemplate: mode === 'single' ? (this.settings.frontmatterTemplate || '') : '',
+            },
+            task: {
+                id: task.id,
+                url: task.url || '',
+                title: task.title ?? null,
+                display_title: task.display_title ?? null,
+                ai_title: task.ai_title ?? null,
+                source_title: task.source_title ?? null,
+                source_description: task.source_description ?? null,
+                summary: task.summary ?? null,
+                note_markdown_content: canonicalizeCloudMarkdown(task.note_markdown_content),
+                source_markdown_content: canonicalizeCloudMarkdown(task.source_markdown_content),
+                note_content_version: task.note_content_version ?? 0,
+                source_content_version: task.source_content_version ?? 0,
+                source_date: task.source_date ?? null,
+                duration_seconds: task.duration_seconds ?? null,
+                content_type: task.content_type ?? null,
+                content_source: task.content_source || '',
+                created_at: task.created_at || '',
+                ai_folder: task.ai_folder ?? null,
+                ai_entities: this.getCleanAiEntities(task),
+                ai_one_liner: task.ai_one_liner ?? null,
+                tags: normalizeTaskTagNames(task.tags),
+                highlights: canonicalHighlights,
+                local_values: canonicalizeRecord(task.local_values),
+                comment_source: canonicalizeRecord(task.comment_source as unknown as Record<string, unknown> | null | undefined),
+                required_assets: canonicalRequiredAssets,
+            },
+        };
+        return await sha256(JSON.stringify(payload));
+    }
+
+    private async tryKeepLocalBeforeAssetDownload(
+        vault: Vault,
+        task: SyncTask,
+        mappedPath: string | undefined,
+        folder: string,
+        restoring: boolean,
+        collisionTask: boolean,
+        mode: 'single' | 'daily',
+        cloudVersionKey: string,
+    ): Promise<SyncResult | null> {
+        if (
+            task.desktop_input
+            || task.subscription_context
+            || this.noteReplacement.has(task.id)
+            || this.keptLocalConflictVersions[task.id] !== cloudVersionKey
+        ) {
+            return null;
+        }
+        if (mode === 'daily') {
+            const mergedBase = this.sanitizeFilenameSegment(`${this.formatDateForFilename(task.created_at)}-${this.getSourceLabel(task)}`) || `merged-${task.id}`;
+            const targetPath = `${folder}/${mergedBase}.md`;
+            const mappedFile = mappedPath ? vault.getFileByPath(mappedPath) : null;
+            if (mappedPath && mappedFile) {
+                const mappedContent = await vault.read(mappedFile);
+                if (this.hasMergeBlock(mappedContent, task.id)) {
+                    if (!await this.matchesStoredProof(task.id, mappedContent, 'daily')) {
+                        this.clearLocalEditConflict(task.id);
+                        this.removePending(task.id);
+                        return this.keptLocalModificationResult(mappedPath);
+                    }
+                    return null;
+                }
+            }
+            const existing = vault.getFileByPath(targetPath);
+            if (!existing) return null;
+            const existingContent = await vault.read(existing);
+            if (restoring && !this.isManagedDailyFile(existingContent)) {
+                return null;
+            }
+            if (this.hasMergeBlock(existingContent, task.id) && !await this.matchesStoredProof(task.id, existingContent, 'daily')) {
+                this.clearLocalEditConflict(task.id);
+                this.removePending(task.id);
+                return this.keptLocalModificationResult(targetPath);
+            }
+            return null;
+        }
+
+        const filename = this.generateFilename(task);
+        const filepath = [folder, filename].filter(Boolean).join('/');
+        if (mappedPath) {
+            const mappedFile = vault.getFileByPath(mappedPath);
+            if (mappedFile) {
+                const fileContent = await vault.read(mappedFile);
+                if (this.hasTaskMarker(fileContent, task.id)) {
+                    if (mappedPath !== filepath && !this.isTaskCollisionPath(mappedPath, task.id)) {
+                        const existingTarget = vault.getAbstractFileByPath(filepath);
+                        if (existingTarget) {
+                            if (!(existingTarget instanceof TFile)) {
+                                return null;
+                            }
+                            const targetContent = await vault.read(existingTarget);
+                            if (!this.hasTaskMarker(targetContent, task.id)) {
+                                return null;
+                            }
+                            if (fileContent !== targetContent) {
+                                this.clearLocalEditConflict(task.id);
+                                this.removePending(task.id);
+                                return this.keptLocalModificationResult(mappedPath);
+                            }
+                            if (!await this.matchesStoredProof(task.id, targetContent, 'single')) {
+                                this.clearLocalEditConflict(task.id);
+                                this.removePending(task.id);
+                                return this.keptLocalModificationResult(filepath);
+                            }
+                            return null;
+                        }
+                    }
+                    if (!await this.matchesStoredProof(task.id, fileContent, 'single')) {
+                        this.clearLocalEditConflict(task.id);
+                        this.removePending(task.id);
+                        return this.keptLocalModificationResult(mappedPath);
+                    }
+                    return null;
+                }
+            }
+        }
+
+        const existingFile = vault.getFileByPath(filepath);
+        if (existingFile) {
+            const fileContent = await vault.read(existingFile);
+            if (this.hasTaskMarker(fileContent, task.id)) {
+                if (!await this.matchesStoredProof(task.id, fileContent, 'single')) {
+                    this.clearLocalEditConflict(task.id);
+                    this.removePending(task.id);
+                    return this.keptLocalModificationResult(filepath);
+                }
+                return null;
+            }
+            const collisionPath = this.taskCollisionPath(filepath, task.id);
+            const collisionTarget = vault.getAbstractFileByPath(collisionPath);
+            if (!collisionTask && !(restoring && !collisionTarget) && collisionTarget instanceof TFile) {
+                const collisionContent = await vault.read(collisionTarget);
+                if (this.hasTaskMarker(collisionContent, task.id) && !await this.matchesStoredProof(task.id, collisionContent, 'single')) {
+                    this.clearLocalEditConflict(task.id);
+                    this.removePending(task.id);
+                    return this.keptLocalModificationResult(collisionPath);
+                }
+            }
+        }
+        return null;
+    }
+
+    private keptLocalModificationResult(
+        filepath: string,
+        reason = '已按用户选择保留当前本地修改',
+    ): SyncResult {
+        return {
+            filepath,
+            skipped: true,
+            keptLocalModification: true,
+            reason,
+            pendingAssets: false,
+            failedAssets: false,
+            localizedAssetCount: 0,
+            unlocalizedImages: false,
+        };
+    }
+
+    private singleNoteCheckBlockedResult(
+        filepath: string,
+        check: { ok: false; keptLocal?: boolean; reason: string },
+        assetResult: Pick<SyncResult, 'pendingAssets' | 'failedAssets' | 'localizedAssetCount' | 'unlocalizedImages'>,
+    ): SyncResult {
+        if (check.keptLocal) {
+            return this.keptLocalModificationResult(filepath, check.reason);
+        }
+        return {
+            filepath,
+            skipped: true,
+            localEditConflict: true,
+            reason: check.reason,
+            ...assetResult,
+        };
+    }
+
     private async checkSingleNoteUpdate(
         file: TFile,
         before: string,
         rendered: string,
         task: SyncTask,
-    ): Promise<{ ok: true; next: string; force: boolean; unchanged: boolean } | { ok: false; reason: string }> {
+        cloudVersionKey: string,
+    ): Promise<
+        | { ok: true; next: string; force: boolean; unchanged: boolean }
+        | { ok: false; keptLocal: true; reason: string }
+        | { ok: false; keptLocal?: false; reason: string }
+    > {
+        const proposedHash = cloudVersionKey;
         let next: string;
         try {
             next = preserveLocalProperties(
@@ -1043,24 +1472,33 @@ export class SyncService {
             const authorized = this.noteReplacement.get(task.id);
             if (authorized !== undefined) {
                 const beforeMatches = before === authorized.before;
-                const proposedMatches = authorized.proposed === undefined || rendered === authorized.proposed;
+                const proposedMatches = this.matchesAuthorizedProposed(authorized, rendered, proposedHash);
                 if (beforeMatches && proposedMatches) {
                     return { ok: true, next: rendered, force: true, unchanged: rendered === before };
                 }
+                delete this.keptLocalConflictVersions[task.id];
                 this.localEditConflicts.set(task.id, {
                     taskId: task.id,
                     filepath: file.path,
                     before,
                     proposed: rendered,
+                    proposedHash,
                     mode: 'single',
                 });
                 return { ok: false, reason: '确认后本地或云端内容已变化，请重新查看差异后再应用云端更新' };
             }
+            if (this.keptLocalConflictVersions[task.id] === proposedHash) {
+                this.clearLocalEditConflict(task.id);
+                this.removePending(task.id);
+                return { ok: false, keptLocal: true, reason: '已按用户选择保留当前本地修改' };
+            }
+            delete this.keptLocalConflictVersions[task.id];
             this.localEditConflicts.set(task.id, {
                 taskId: task.id,
                 filepath: file.path,
                 before,
                 proposed: rendered,
+                proposedHash,
                 mode: 'single',
             });
             return {
@@ -1073,13 +1511,15 @@ export class SyncService {
         const authorized = this.noteReplacement.get(task.id);
         if (authorized !== undefined) {
             const beforeMatches = before === authorized.before;
-            const proposedMatches = authorized.proposed === undefined || next === authorized.proposed;
+            const proposedMatches = this.matchesAuthorizedProposed(authorized, next, proposedHash);
             if (!beforeMatches || !proposedMatches) {
+                delete this.keptLocalConflictVersions[task.id];
                 this.localEditConflicts.set(task.id, {
                     taskId: task.id,
                     filepath: file.path,
                     before,
                     proposed: next,
+                    proposedHash,
                     mode: 'single',
                 });
                 return { ok: false, reason: '确认后本地或云端内容已变化，请重新查看差异后再应用云端更新' };
@@ -1092,11 +1532,18 @@ export class SyncService {
         if (await this.matchesStoredProof(task.id, before, 'single')) {
             return { ok: true, next, force: false, unchanged: false };
         }
+        if (this.keptLocalConflictVersions[task.id] === proposedHash) {
+            this.clearLocalEditConflict(task.id);
+            this.removePending(task.id);
+            return { ok: false, keptLocal: true, reason: '已按用户选择保留当前本地修改' };
+        }
+        delete this.keptLocalConflictVersions[task.id];
         this.localEditConflicts.set(task.id, {
             taskId: task.id,
             filepath: file.path,
             before,
             proposed: next,
+            proposedHash,
             mode: 'single',
         });
         return {
@@ -1129,6 +1576,7 @@ export class SyncService {
             filepath,
             contentHash: await this.computeSingleNoteHash(writtenContent),
         };
+        delete this.keptLocalConflictVersions[taskId];
         this.localEditConflicts.delete(taskId);
         this.noteReplacement.delete(taskId);
     }
@@ -1138,6 +1586,7 @@ export class SyncService {
             filepath,
             contentHash: await sha256(blockContent),
         };
+        delete this.keptLocalConflictVersions[taskId];
         this.localEditConflicts.delete(taskId);
         this.noteReplacement.delete(taskId);
     }
@@ -1151,10 +1600,15 @@ export class SyncService {
         // Freeze the content settings while downloads and Vault writes await I/O.
         const settings = { ...this.settings };
         const writer = new SyncService(settings, this.fileManager ?? undefined);
+        const initialPending = new Set(this.pendingTaskIds);
+        const initialCollisions = new Set(this.collisionTaskIds);
+        const initialIgnored = new Set(this.ignoredTaskIds);
+        const initialKeptLocal: Record<number, string> = { ...this.keptLocalConflictVersions };
         writer.taskFileMap = this.taskFileMap;
-        writer.collisionTaskIds = this.collisionTaskIds;
-        writer.ignoredTaskIds = this.ignoredTaskIds;
-        writer.pendingTaskIds = this.pendingTaskIds;
+        writer.collisionTaskIds = new Set(this.collisionTaskIds);
+        writer.ignoredTaskIds = new Set(this.ignoredTaskIds);
+        writer.pendingTaskIds = [...this.pendingTaskIds];
+        writer.keptLocalConflictVersions = { ...this.keptLocalConflictVersions };
         writer.warnedUnmanagedDailyPaths = this.warnedUnmanagedDailyPaths;
         writer.archiveCollisions = this.archiveCollisions;
         writer.legacyProofs = this.legacyProofs;
@@ -1167,12 +1621,55 @@ export class SyncService {
         } finally {
             this.subscriptionReplacement.delete(task.id);
             this.noteReplacement.delete(task.id);
-            this.collisionTaskIds = writer.collisionTaskIds;
-            this.pendingTaskIds = writer.pendingTaskIds;
+            for (const id of writer.ignoredTaskIds) {
+                if (!initialIgnored.has(id)) {
+                    this.markIgnored(id);
+                }
+            }
+            for (const id of initialIgnored) {
+                if (!writer.ignoredTaskIds.has(id)) {
+                    this.removeIgnored(id);
+                }
+            }
+            const writerPending = new Set(writer.pendingTaskIds);
+            for (const id of writerPending) {
+                if (!initialPending.has(id)) {
+                    this.markPending(id);
+                }
+            }
+            for (const id of initialPending) {
+                if (!writerPending.has(id)) {
+                    this.removePending(id);
+                }
+            }
+            for (const id of writer.collisionTaskIds) {
+                if (!initialCollisions.has(id)) {
+                    this.collisionTaskIds.add(id);
+                }
+            }
+            for (const id of initialCollisions) {
+                if (!writer.collisionTaskIds.has(id)) {
+                    this.collisionTaskIds.delete(id);
+                }
+            }
+            for (const [key, hash] of Object.entries(writer.keptLocalConflictVersions)) {
+                const id = Number(key);
+                if (initialKeptLocal[id] !== hash) {
+                    this.keptLocalConflictVersions[id] = hash;
+                }
+            }
+            for (const [key, initialHash] of Object.entries(initialKeptLocal)) {
+                const id = Number(key);
+                if (!Object.prototype.hasOwnProperty.call(writer.keptLocalConflictVersions, id)
+                    && this.keptLocalConflictVersions[id] === initialHash) {
+                    delete this.keptLocalConflictVersions[id];
+                }
+            }
         }
     }
 
     private async writeTaskToVault(vault: Vault, task: SyncTask, folderTemplate: string, template: string): Promise<SyncResult> {
+        const sourceTask = task;
         const filterSkipReason = getLocalSyncFilterSkipReason(task, this.settings);
         if (filterSkipReason) {
             return {
@@ -1209,6 +1706,21 @@ export class SyncService {
         let folder = this.resolveFolderPath(task, folderTemplate);
         if ((task.subscription_context || this.isCommentTask(task)) && mappedFilePresent && mappedPath) {
             folder = mappedPath.split('/').slice(0, -1).join('/');
+        }
+        const conflictMode: 'single' | 'daily' = this.shouldMergeDaily(task) ? 'daily' : 'single';
+        const cloudVersionKey = await this.computeCloudVersionKey(sourceTask, conflictMode, template);
+        const earlyKeptLocal = await this.tryKeepLocalBeforeAssetDownload(
+            vault,
+            task,
+            mappedPath,
+            folder,
+            restoring,
+            collisionTask,
+            conflictMode,
+            cloudVersionKey,
+        );
+        if (earlyKeptLocal) {
+            return earlyKeptLocal;
         }
         const selectedTask = task.ack_scope ? {
             ...task,
@@ -1273,7 +1785,7 @@ export class SyncService {
             }
         }
         if (this.shouldMergeDaily(localizedTask)) {
-            return finalize(await this.renderMergedTask(vault, localizedTask, folder, body, assetResult, restoring));
+            return finalize(await this.renderMergedTask(vault, localizedTask, folder, body, assetResult, restoring, cloudVersionKey));
         }
 
         const content = this.renderSingleTask(localizedTask, body, true);
@@ -1290,9 +1802,9 @@ export class SyncService {
                 if (this.hasTaskMarker(fileContent, task.id)) {
                     if (mappedPath !== filepath) {
                         if (this.isTaskCollisionPath(mappedPath, task.id)) {
-                            const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task);
+                            const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task, cloudVersionKey);
                             if (!check.ok) {
-                                return { filepath: mappedPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                                return this.singleNoteCheckBlockedResult(mappedPath, check, assetResult);
                             }
                             const written = check.unchanged
                                 ? fileContent
@@ -1333,15 +1845,23 @@ export class SyncService {
                                     const latestMapped = await vault.read(mappedFile);
                                     const latestTarget = await vault.read(existingTarget);
                                     const nextTarget = computeDuplicateNext(latestTarget);
+                                    const proposedHash = cloudVersionKey;
                                     const duplicateBefore = `<!-- ${mappedPath} -->\n${latestMapped}\n\n<!-- ${filepath} -->\n${latestTarget}`;
                                     const beforeMatches = authorized !== undefined && authorized.before === duplicateBefore;
-                                    const proposedMatches = authorized !== undefined && (authorized.proposed === undefined || authorized.proposed === nextTarget);
+                                    const proposedMatches = authorized !== undefined && this.matchesAuthorizedProposed(authorized, nextTarget, proposedHash);
                                     if (!beforeMatches || !proposedMatches) {
+                                        if (authorized === undefined && this.keptLocalConflictVersions[task.id] === proposedHash) {
+                                            this.clearLocalEditConflict(task.id);
+                                            this.removePending(task.id);
+                                            return this.keptLocalModificationResult(mappedPath);
+                                        }
+                                        delete this.keptLocalConflictVersions[task.id];
                                         this.localEditConflicts.set(task.id, {
                                             taskId: task.id,
                                             filepath: mappedPath,
                                             before: duplicateBefore,
                                             proposed: nextTarget,
+                                            proposedHash,
                                             mode: 'single',
                                         });
                                         return {
@@ -1367,11 +1887,13 @@ export class SyncService {
                                     if (postWriteMapped !== latestMapped) {
                                         await backupNote(vault, task.id, postWriteMapped);
                                         this.noteReplacement.delete(task.id);
+                                        delete this.keptLocalConflictVersions[task.id];
                                         this.localEditConflicts.set(task.id, {
                                             taskId: task.id,
                                             filepath: mappedPath,
                                             before: `<!-- ${mappedPath} -->\n${postWriteMapped}\n\n<!-- ${filepath} -->\n${written}`,
                                             proposed: written,
+                                            proposedHash,
                                             mode: 'single',
                                         });
                                         return {
@@ -1391,9 +1913,9 @@ export class SyncService {
                                 // Automatic sync with an identical target copy: update target safely if needed,
                                 // and preserve the old path copy instead of trashing it automatically so any
                                 // concurrent or fresh edit to mappedFile can never be lost without confirmation.
-                                const check = await this.checkSingleNoteUpdate(existingTarget, targetContent, content, task);
+                                const check = await this.checkSingleNoteUpdate(existingTarget, targetContent, content, task, cloudVersionKey);
                                 if (!check.ok) {
-                                    return { filepath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                                    return this.singleNoteCheckBlockedResult(filepath, check, assetResult);
                                 }
                                 const written = check.unchanged
                                     ? targetContent
@@ -1412,9 +1934,9 @@ export class SyncService {
                                 reason: `目标文件 ${filename} 已存在且不含任务标记，无法重命名，已跳过`,
                             };
                         }
-                        const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task);
+                        const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task, cloudVersionKey);
                         if (!check.ok) {
-                            return { filepath: mappedPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                            return this.singleNoteCheckBlockedResult(mappedPath, check, assetResult);
                         }
                         if (check.force) {
                             await backupNote(vault, task.id, fileContent);
@@ -1455,12 +1977,15 @@ export class SyncService {
                                     } catch {
                                         proposed = content;
                                     }
+                                    const proposedHash = cloudVersionKey;
                                     this.markPending(task.id);
+                                    delete this.keptLocalConflictVersions[task.id];
                                     this.localEditConflicts.set(task.id, {
                                         taskId: task.id,
                                         filepath,
                                         before: latest,
                                         proposed,
+                                        proposedHash,
                                         mode: 'single',
                                     });
                                     return {
@@ -1478,9 +2003,9 @@ export class SyncService {
                         this.taskFileMap[task.id] = filepath;
                         return finalize(this.completedResult(task.id, filepath, assetResult));
                     }
-                    const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task);
+                    const check = await this.checkSingleNoteUpdate(mappedFile, fileContent, content, task, cloudVersionKey);
                     if (!check.ok) {
-                        return { filepath: mappedPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                        return this.singleNoteCheckBlockedResult(mappedPath, check, assetResult);
                     }
                     const written = check.unchanged
                         ? fileContent
@@ -1501,9 +2026,9 @@ export class SyncService {
         if (existingFile) {
             const fileContent = await vault.read(existingFile);
             if (this.hasTaskMarker(fileContent, task.id)) {
-                const check = await this.checkSingleNoteUpdate(existingFile, fileContent, content, task);
+                const check = await this.checkSingleNoteUpdate(existingFile, fileContent, content, task, cloudVersionKey);
                 if (!check.ok) {
-                    return { filepath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                    return this.singleNoteCheckBlockedResult(filepath, check, assetResult);
                 }
                 const written = check.unchanged
                     ? fileContent
@@ -1538,9 +2063,9 @@ export class SyncService {
                         reason: `目标文件 ${collisionPath} 已存在且不含任务标记，已跳过`,
                     };
                 }
-                const check = await this.checkSingleNoteUpdate(collisionTarget, collisionContent, content, task);
+                const check = await this.checkSingleNoteUpdate(collisionTarget, collisionContent, content, task, cloudVersionKey);
                 if (!check.ok) {
-                    return { filepath: collisionPath, skipped: true, localEditConflict: true, reason: check.reason, ...assetResult };
+                    return this.singleNoteCheckBlockedResult(collisionPath, check, assetResult);
                 }
                 const written = check.unchanged
                     ? collisionContent
@@ -1886,22 +2411,26 @@ export class SyncService {
         block: string,
         task: SyncTask,
         assetResult: Pick<SyncResult, 'pendingAssets' | 'failedAssets' | 'localizedAssetCount' | 'unlocalizedImages'>,
+        cloudVersionKey: string,
     ): Promise<SyncResult> {
         const nextBlock = preserveLocalTemplateValues(existingContent, block, task.id, task.local_values);
         const hasExistingBlock = this.hasMergeBlock(existingContent, task.id);
         let forceBackup = false;
         if (hasExistingBlock) {
             const currentBlock = savedTaskContent(existingContent, task.id);
+            const proposedHash = cloudVersionKey;
             const authorized = this.noteReplacement.get(task.id);
             if (authorized !== undefined) {
                 const beforeMatches = currentBlock === authorized.before || existingContent === authorized.before;
-                const proposedMatches = authorized.proposed === undefined || nextBlock === authorized.proposed;
+                const proposedMatches = this.matchesAuthorizedProposed(authorized, nextBlock, proposedHash);
                 if (!beforeMatches || !proposedMatches) {
+                    delete this.keptLocalConflictVersions[task.id];
                     this.localEditConflicts.set(task.id, {
                         taskId: task.id,
                         filepath,
                         before: currentBlock,
                         proposed: nextBlock,
+                        proposedHash,
                         mode: 'daily',
                     });
                     return {
@@ -1915,11 +2444,18 @@ export class SyncService {
                 forceBackup = true;
             } else if (nextBlock !== currentBlock) {
                 if (!await this.matchesStoredProof(task.id, existingContent, 'daily')) {
+                    if (this.keptLocalConflictVersions[task.id] === proposedHash) {
+                        this.clearLocalEditConflict(task.id);
+                        this.removePending(task.id);
+                        return this.keptLocalModificationResult(filepath);
+                    }
+                    delete this.keptLocalConflictVersions[task.id];
                     this.localEditConflicts.set(task.id, {
                         taskId: task.id,
                         filepath,
                         before: currentBlock,
                         proposed: nextBlock,
+                        proposedHash,
                         mode: 'daily',
                     });
                     return {
@@ -1954,6 +2490,7 @@ export class SyncService {
         content: string,
         assetResult: Pick<SyncResult, 'pendingAssets' | 'failedAssets' | 'localizedAssetCount' | 'unlocalizedImages'>,
         restoring: boolean,
+        cloudVersionKey: string,
     ): Promise<SyncResult> {
         const mergedBase = this.sanitizeFilenameSegment(`${this.formatDateForFilename(task.created_at)}-${this.getSourceLabel(task)}`) || `merged-${task.id}`;
         const targetPath = `${folder}/${mergedBase}.md`;
@@ -1963,7 +2500,7 @@ export class SyncService {
         if (mappedFile) {
             const mappedContent = await vault.read(mappedFile);
             if (this.hasMergeBlock(mappedContent, task.id)) {
-                return this.writeDailyBlockSafely(vault, mappedFile, mappedPath, mappedContent, block, task, assetResult);
+                return this.writeDailyBlockSafely(vault, mappedFile, mappedPath, mappedContent, block, task, assetResult, cloudVersionKey);
             }
         }
         let filepath = targetPath;
@@ -1992,7 +2529,7 @@ export class SyncService {
         }
 
         const existingContent = await vault.read(existing);
-        return this.writeDailyBlockSafely(vault, existing, filepath, existingContent, block, task, assetResult);
+        return this.writeDailyBlockSafely(vault, existing, filepath, existingContent, block, task, assetResult, cloudVersionKey);
     }
 
     private dailyWarning(path: string, warning?: string): string | undefined {

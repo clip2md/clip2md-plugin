@@ -173,6 +173,27 @@ function isNumberArray(value: unknown): value is number[] {
   );
 }
 
+type PluginLocalState = LocalDeviceState & {
+  keptLocalConflictVersions?: Record<number, string>;
+};
+
+function parseKeptLocalConflictVersions(value: unknown): Record<number, string> {
+  if (!isRecord(value)) return {};
+  const result: Record<number, string> = {};
+  for (const [key, hash] of Object.entries(value)) {
+    const id = Number(key);
+    if (
+      Number.isSafeInteger(id) &&
+      id > 0 &&
+      typeof hash === "string" &&
+      hash.length > 0
+    ) {
+      result[id] = hash;
+    }
+  }
+  return result;
+}
+
 type ConnectionState =
   | "unconfigured"
   | "configured"
@@ -196,6 +217,7 @@ interface SyncCounters {
   ignored: number;
   skipped: number;
   filtered: number;
+  keptLocal?: number;
   failed: number;
   ackBlockedCount: number;
   ackBlockedReasons: Set<string>;
@@ -236,6 +258,9 @@ export default class BijiSyncPlugin extends Plugin {
   private configurationCleared = false;
   private updatePaused = false;
   private maintenanceRunning = false;
+  private pendingConflictFollowUpApiKey: string | null = null;
+  private syncRunSeq = 0;
+  private activeSyncRunId = 0;
   private desktopVariableWarning = "";
   notifyDesktopVariableAvailability(): void {
     if (!Platform.isDesktopApp) return;
@@ -249,6 +274,21 @@ export default class BijiSyncPlugin extends Plugin {
   renderDiagnostics(container: HTMLElement): void {
     this.diagnostics?.render(container, async () => {
       this.configurationCleared = true;
+      this.pendingConflictFollowUpApiKey = null;
+      this.syncService?.setKeptLocalConflictVersions?.({});
+      if (this.localState) {
+        delete this.localState.keptLocalConflictVersions;
+        if (
+          typeof this.app?.saveLocalStorage === "function" &&
+          typeof this.app?.loadLocalStorage === "function"
+        ) {
+          try {
+            saveLocalDeviceState(this.app, this.localState);
+          } catch {
+            // Ignore localStorage verification errors while clearing configuration.
+          }
+        }
+      }
       await this.retainedConfig?.clear();
       await this.saveData({});
       const dir = `${this.app.vault.configDir}/${CONFIG_BACKUP_DIR}`;
@@ -295,7 +335,7 @@ export default class BijiSyncPlugin extends Plugin {
   private persistenceQueue: Promise<void> = Promise.resolve();
   private restoreMissingMappedTasksOnNextSync = false;
   private syncWriteInProgress = false;
-  private localState: LocalDeviceState;
+  private localState: PluginLocalState;
   subscriptionError = "";
   subscriptionErrorKind: ArchiveErrorKind | null = null;
   subscriptionLoading = false;
@@ -467,16 +507,13 @@ export default class BijiSyncPlugin extends Plugin {
     this.settings.credentialName = this.localState.credentialName;
     this.settings.apiKey =
       this.app.secretStorage.getSecret(API_SECRET_ID) || "";
+    this.observedCredential = this.settings.apiKey;
     this.settings.lastSyncSummary = this.localState.lastSyncSummary;
     this.restoreMissingMappedTasksOnNextSync =
       this.localState.restoreMissingMappedTasksOnNextSync;
     this.syncService = new SyncService(this.settings, this.app.fileManager);
     this.syncService.logger = this.logger;
-    this.syncService.setCursor(this.localState.cursor);
-    this.syncService.loadTaskFileMap(this.localState.taskFileMap);
-    this.syncService.loadNoteContentProofs?.(this.localState.noteContentProofs ?? {});
-    this.syncService.loadIgnoredTaskIds(this.localState.ignoredTaskIds);
-    this.syncService.loadPendingTaskIds(this.localState.pendingTaskIds);
+    this.restoreLocalSyncState();
     this.syncAckQueue = new SyncAckQueue(
       () => this.persistSyncState(),
       (ack) => this.deliverSyncAck(ack),
@@ -678,6 +715,7 @@ export default class BijiSyncPlugin extends Plugin {
     this.clientInfoReporter?.stop();
     this.recoveryDispatch?.stop();
     this.unloading=true;
+    this.pendingConflictFollowUpApiKey = null;
     this.cloudAccount?.dispose();
     this.logger?.log("plugin.stop");
     this.diagnostics?.stop();
@@ -755,6 +793,10 @@ export default class BijiSyncPlugin extends Plugin {
       this.app.secretStorage.getSecret(API_SECRET_ID) !== this.settings.apiKey
     ) {
       this.localState.credentialInvalid = false;
+      this.syncService?.setKeptLocalConflictVersions?.({});
+      if (this.localState) {
+        delete this.localState.keptLocalConflictVersions;
+      }
       this.updateConnectionState(
         this.settings.apiKey ? "configured" : "unconfigured",
       );
@@ -998,12 +1040,19 @@ export default class BijiSyncPlugin extends Plugin {
   ): Promise<void> {
     const pendingKey = this.app.secretStorage.getSecret(PENDING_SECRET_ID);
     if (!pendingKey) throw new Error("待领取 Key 的本机草稿丢失，请重新扫码");
-    if (pendingKey !== this.settings.apiKey && this.localState.subscriptions) {
-      this.localState.subscriptions.unverified = true;
-      this.subscriptionNotes = [];
+    if (pendingKey !== this.settings.apiKey) {
+      this.syncService?.setKeptLocalConflictVersions?.({});
+      if (this.localState) {
+        delete this.localState.keptLocalConflictVersions;
+      }
+      if (this.localState.subscriptions) {
+        this.localState.subscriptions.unverified = true;
+        this.subscriptionNotes = [];
+      }
     }
     setLocalSecret(this.app, API_SECRET_ID, pendingKey);
     this.settings.apiKey = pendingKey;
+    this.syncService?.updateSettings?.(this.settings);
     this.getCredentialGeneration();
     this.settings.credentialId = credentialId;
     this.settings.credentialName =
@@ -1179,6 +1228,19 @@ export default class BijiSyncPlugin extends Plugin {
     }
   }
 
+  private restoreLocalSyncState() {
+    this.syncService.setCursor(this.localState.cursor);
+    this.syncService.loadTaskFileMap(this.localState.taskFileMap);
+    this.syncService.loadNoteContentProofs?.(
+      this.localState.noteContentProofs ?? {},
+    );
+    this.syncService.setKeptLocalConflictVersions?.(
+      parseKeptLocalConflictVersions(this.localState.keptLocalConflictVersions),
+    );
+    this.syncService.loadIgnoredTaskIds(this.localState.ignoredTaskIds);
+    this.syncService.loadPendingTaskIds(this.localState.pendingTaskIds);
+  }
+
   async persistSyncState() {
     await this.persistPluginState(false);
   }
@@ -1194,10 +1256,12 @@ export default class BijiSyncPlugin extends Plugin {
   /** Queue tasks call the writer directly; it must never enqueue itself. */
   private async writePluginState(
     includeShared: boolean,
-    stateUpdates: Partial<LocalDeviceState> = {},
+    stateUpdates: Partial<PluginLocalState> = {},
   ): Promise<void> {
     setLocalSecret(this.app, API_SECRET_ID, this.settings.apiKey);
-    const nextState: LocalDeviceState = {
+    const keptLocalConflictVersions =
+      this.syncService?.getKeptLocalConflictVersions?.();
+    const nextState: PluginLocalState = {
       ...this.localState,
       ...stateUpdates,
       version: 1,
@@ -1216,6 +1280,14 @@ export default class BijiSyncPlugin extends Plugin {
       pendingAcks: this.syncAckQueue?.snapshot() ?? [],
       lastSyncSummary: this.settings.lastSyncSummary,
     };
+    if (
+      keptLocalConflictVersions &&
+      Object.keys(keptLocalConflictVersions).length > 0
+    ) {
+      nextState.keptLocalConflictVersions = { ...keptLocalConflictVersions };
+    } else {
+      delete nextState.keptLocalConflictVersions;
+    }
     saveLocalDeviceState(this.app, nextState);
     this.localState = nextState;
     this.clientInfoChanged();
@@ -1491,6 +1563,10 @@ export default class BijiSyncPlugin extends Plugin {
       this.observedCredential !== key
     ) {
       this.credentialGeneration = (this.credentialGeneration || 0) + 1;
+      this.syncService?.setKeptLocalConflictVersions?.({});
+      if (this.localState) {
+        delete this.localState.keptLocalConflictVersions;
+      }
       if (this.localState?.subscriptions)
         this.localState.subscriptions.unverified = true;
       this.subscriptionNotes = [];
@@ -1697,6 +1773,7 @@ export default class BijiSyncPlugin extends Plugin {
           this.syncService.setCursor(null);
           this.syncService.loadTaskFileMap({});
           this.syncService.loadNoteContentProofs?.({});
+          this.syncService.setKeptLocalConflictVersions?.({});
           this.syncService.loadPendingTaskIds([]);
           this.syncService.loadIgnoredTaskIds([]);
           this.syncAckQueue.load([]);
@@ -2208,6 +2285,8 @@ export default class BijiSyncPlugin extends Plugin {
     }
 
     this.syncing = true;
+    const syncRunId = (this.syncRunSeq = (this.syncRunSeq ?? 0) + 1);
+    this.activeSyncRunId = syncRunId;
     this.syncOperation = diagnosticId();
     this.syncService.operation = this.syncOperation;
     this.logger?.log("sync.started", { source: trigger }, "info", this.syncOperation);
@@ -2238,6 +2317,7 @@ export default class BijiSyncPlugin extends Plugin {
       ignored: 0,
       skipped: 0,
       filtered: 0,
+      keptLocal: 0,
       failed: 0,
       ackBlockedCount: 0,
       ackBlockedReasons: new Set(),
@@ -2338,7 +2418,10 @@ export default class BijiSyncPlugin extends Plugin {
       }
 
       counters.pending += this.syncAckQueue.snapshot().length;
-      const unrecoveredSkipped = Math.max(0, counters.skipped - (counters.filtered || 0));
+      const unrecoveredSkipped = Math.max(
+        0,
+        counters.skipped - (counters.filtered || 0) - (counters.keptLocal || 0),
+      );
       const outcome =
         counters.failed > 0
           ? "failed"
@@ -2419,13 +2502,52 @@ export default class BijiSyncPlugin extends Plugin {
       this.updateRibbonState();
       this.updateViewActions();
       this.refreshSettingTab();
-      if (typeof this.app.vault.getMarkdownFiles === "function") {
-        await refreshCommentLinks(
-          this.app.vault,
-          this.syncService.getTaskFileMap(),
-        );
-        await this.rebuildSubscriptions();
-        await this.refreshSubscriptionSnapshot();
+      const scheduleConflictFollowUp = () => {
+        if (!this.syncing && this.activeSyncRunId === syncRunId) {
+          const followUpApiKey = this.pendingConflictFollowUpApiKey;
+          this.pendingConflictFollowUpApiKey = null;
+          if (
+            followUpApiKey &&
+            !this.unloading &&
+            !this.updatePaused &&
+            !this.configurationCleared &&
+            this.connectionState !== "invalid" &&
+            this.settings.apiKey === followUpApiKey
+          ) {
+            queueMicrotask(() => {
+              if (
+                this.unloading ||
+                this.updatePaused ||
+                this.configurationCleared ||
+                this.connectionState === "invalid" ||
+                this.settings.apiKey !== followUpApiKey
+              ) {
+                return;
+              }
+              if (this.syncing) {
+                this.pendingConflictFollowUpApiKey ??= followUpApiKey;
+                return;
+              }
+              void this.syncNow("manual");
+            });
+          }
+        }
+      };
+      // Schedule any confirmed cloud-update follow-up immediately upon
+      // releasing the sync lock so it does not wait on unrelated Vault reads
+      // in refreshCommentLinks / subscription snapshot refresh.
+      scheduleConflictFollowUp();
+      try {
+        if (typeof this.app.vault.getMarkdownFiles === "function") {
+          await refreshCommentLinks(
+            this.app.vault,
+            this.syncService.getTaskFileMap(),
+          );
+          await this.rebuildSubscriptions();
+          await this.refreshSubscriptionSnapshot();
+        }
+      } finally {
+        scheduleConflictFollowUp();
       }
     }
   }
@@ -2570,11 +2692,21 @@ export default class BijiSyncPlugin extends Plugin {
             );
         this.syncService.removePending(item.taskId);
         this.syncService.removeIgnored(item.taskId);
+        this.syncService.clearKeptLocalConflict?.(item.taskId);
         delete this.syncService.getTaskFileMap()[item.taskId];
         await this.persistSyncState();
         continue;
       }
       if (!item.task) {
+        continue;
+      }
+      if (
+        !restoring &&
+        typeof this.syncService.getPendingTaskIds === "function" &&
+        !this.syncService.getPendingTaskIds().includes(item.taskId)
+      ) {
+        counters.total = Math.max(counters.processed, counters.total - 1);
+        this.updateSyncProgress(counters, "syncing");
         continue;
       }
       if (processedTaskIds.has(item.task.id)) {
@@ -2712,6 +2844,7 @@ export default class BijiSyncPlugin extends Plugin {
         this.syncWriteInProgress = false;
       }
 
+      let localEditKept = false;
       if (result.localEditConflict) {
         const conflict = this.syncService.localEditConflict(task.id);
         new Notice(
@@ -2719,6 +2852,7 @@ export default class BijiSyncPlugin extends Plugin {
           8000,
         );
         if (conflict) {
+          const modalApiKey = this.settings.apiKey;
           const modal = new Modal(this.app);
           modal.titleEl.setText(`任务 #${task.id}：本地笔记冲突`);
           modal.contentEl.createEl("p", {
@@ -2737,18 +2871,54 @@ export default class BijiSyncPlugin extends Plugin {
           new Setting(modal.contentEl)
             .addButton((b) =>
               b.setButtonText("保留本地修改").onClick(() => {
-                this.syncService.clearLocalEditConflict(task.id);
-                this.syncService.removePending?.(task.id);
-                void this.persistSyncState();
+                if (
+                  !this.unloading &&
+                  !this.configurationCleared &&
+                  this.settings.apiKey === modalApiKey
+                ) {
+                  let kept = true;
+                  if (this.syncService.keepLocalEditConflict) {
+                    kept = this.syncService.keepLocalEditConflict(
+                      task.id,
+                      conflict.proposedHash,
+                    );
+                  } else {
+                    this.syncService.clearLocalEditConflict(task.id);
+                    this.syncService.removePending?.(task.id);
+                  }
+                  if (kept) {
+                    localEditKept = true;
+                    void this.syncAckQueue?.remove(task.id)?.catch(() => undefined);
+                    void this.persistSyncState();
+                  }
+                }
                 modal.close();
               }),
             )
             .addButton((b) =>
               b.setButtonText("备份原文件并应用云端更新").onClick(() => {
-                this.syncService.authorizeNoteReplacement(task.id, conflict.before, conflict.proposed);
-                this.syncService.markPending(task.id);
                 modal.close();
-                void this.syncNow();
+                if (
+                  this.unloading ||
+                  this.configurationCleared ||
+                  !modalApiKey ||
+                  this.settings.apiKey !== modalApiKey
+                ) {
+                  return;
+                }
+                this.syncService.authorizeNoteReplacement(
+                  task.id,
+                  conflict.before,
+                  conflict.proposed,
+                  conflict.proposedHash,
+                );
+                this.syncService.markPending(task.id);
+                void this.persistSyncState();
+                if (this.syncing) {
+                  this.pendingConflictFollowUpApiKey = modalApiKey;
+                  return;
+                }
+                void this.syncNow("manual");
               }),
             );
           modal.open();
@@ -2781,6 +2951,15 @@ export default class BijiSyncPlugin extends Plugin {
         this.updateSyncProgress(counters, "syncing");
         continue;
       }
+      if (result.keptLocalModification) {
+        this.syncService.removePending?.(task.id);
+        await this.syncAckQueue.remove(task.id);
+        await this.persistSyncState();
+        counters.skipped += 1;
+        counters.keptLocal = (counters.keptLocal || 0) + 1;
+        this.updateSyncProgress(counters, "syncing");
+        continue;
+      }
       if (task.subscription_context) {
         this.getSubscriptionState().statuses[task.id] = {
           status: result.subscriptionConflict
@@ -2801,7 +2980,9 @@ export default class BijiSyncPlugin extends Plugin {
       }
       this.recordBlockedAck(task, result, counters);
       if (result.skipped) {
-        this.syncService.markPending(task.id);
+        if (!localEditKept) {
+          this.syncService.markPending(task.id);
+        }
         counters.skipped += 1;
         console.warn(`Clip2MD: 任务 ${task.id} 已跳过: ${result.reason}`);
       } else if (result.pendingAssets || result.failedAssets) {
