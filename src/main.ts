@@ -261,6 +261,7 @@ export default class BijiSyncPlugin extends Plugin {
   private pendingConflictFollowUpApiKey: string | null = null;
   private syncRunSeq = 0;
   private activeSyncRunId = 0;
+  private syncIdleWaiters: Array<() => void> = [];
   private desktopVariableWarning = "";
   notifyDesktopVariableAvailability(): void {
     if (!Platform.isDesktopApp) return;
@@ -715,6 +716,7 @@ export default class BijiSyncPlugin extends Plugin {
     this.clientInfoReporter?.stop();
     this.recoveryDispatch?.stop();
     this.unloading=true;
+    this.notifySyncIdle();
     this.pendingConflictFollowUpApiKey = null;
     this.cloudAccount?.dispose();
     this.logger?.log("plugin.stop");
@@ -2478,6 +2480,7 @@ export default class BijiSyncPlugin extends Plugin {
       return summary;
     } finally {
       this.syncing = false;
+      this.notifySyncIdle();
       this.processedCount = 0;
       this.syncProgress = {
         phase: "idle",
@@ -2549,6 +2552,15 @@ export default class BijiSyncPlugin extends Plugin {
       } finally {
         scheduleConflictFollowUp();
       }
+    }
+  }
+
+  private notifySyncIdle(): void {
+    const waiters = this.syncIdleWaiters;
+    if (!waiters || waiters.length === 0) return;
+    this.syncIdleWaiters = [];
+    for (const resolve of waiters) {
+      resolve();
     }
   }
 

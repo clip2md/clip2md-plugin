@@ -37,6 +37,8 @@ describe('bounded detailed diagnostics', () => {
     expect(redact('write failed Notes/私人笔记.md and Command failed: ffmpeg --private-option')).not.toMatch(/私人笔记|--private-option/);
     expect(redact('原站媒体返回 HTTP 403（text/html），未取得完整媒体')).toBe('原站媒体返回 HTTP 403（text/html），未取得完整媒体');
     expect(redact('原站媒体返回 HTTP 503（text/plain; charset=UTF-8），未取得完整媒体')).toBe('原站媒体返回 HTTP 503（text/plain; charset=UTF-8），未取得完整媒体');
+    const summaryError = '原站媒体返回 HTTP 403（text/html），未取得完整媒体（共尝试 2 个节点：upos-sz-mirrorcosov.bilivideo.com:567，upos-hz-mirrorakam.akamaized.net:403）；主节点失败：原站媒体返回 HTTP 567（text/html; charset=UTF-8），未取得完整媒体（共尝试 3 个节点：upos-sz-mirrorcosov.bilivideo.com:567×2，upos-hz-mirrorakam.akamaized.net:403）';
+    expect(redact(summaryError)).toBe(summaryError);
     expect(redact('写入失败（Notes/私人笔记.md），以及 text/secret.md 和 video/private.mp4')).toBe('写入失败（[path]），以及 [path] 和 [path]');
     logger.log('queue.failed', { taskId: 48991 }, 'error', undefined, Object.assign(new Error('原站媒体返回 HTTP 403（text/html），未取得完整媒体'), { status: 403 }));
     await logger.flush();
