@@ -50,10 +50,12 @@ export interface BijiSyncSettings {
     targetFolder: string;
     commentFolder?: string;
     sourcePropertiesTemplateInitialized?: boolean;
+    sourceNotePropertyInitialized?: boolean;
     filenameTemplate: string;
     filenameDateFormat: string;
     titleMode?: TitleMode;
     customTitleTemplate?: string;
+    stripDouyinTitleHashtags?: boolean;
     template: string;
     frontmatterTemplate: string;
     dailyMergeFrontmatterTemplate: string;
@@ -973,6 +975,20 @@ export class BijiSyncSettingTab extends PluginSettingTab {
                 custom.settingEl.hidden = value !== 'custom';
                 this.runAsync(async () => { await this.plugin.saveSettings(); this.updatePreview(containerEl); this.noteContent?.refreshPreview(); });
             }));
+
+        new Setting(organization)
+            .setName('去除抖音标题中的 #话题 标签')
+            .setDesc('仅对抖音内容生效：从笔记标题和文件名中移除 #话题，并自动写入属性 tags，同时保留原始标题。')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.stripDouyinTitleHashtags === true)
+                .onChange(value => {
+                    this.runAsync(async () => {
+                        this.plugin.settings.stripDouyinTitleHashtags = value;
+                        await this.plugin.saveSettings();
+                        this.updatePreview(containerEl);
+                        this.noteContent?.refreshPreview();
+                    });
+                }));
 
         new Setting(organization)
             .setName('文件夹/文件名预设')

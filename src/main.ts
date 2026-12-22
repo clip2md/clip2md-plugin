@@ -1,6 +1,6 @@
 import { desktopTokens } from "./desktop-variables";
 import { Modal, Setting, Platform } from "obsidian";
-import { withSourcePropertyTemplate } from './property-template';
+import { withSourceNotePropertyTemplate, withSourcePropertyTemplate } from './property-template';
 import { DesktopSettingsPage, setDesktopEnabled } from "./desktop-settings-page";
 import { CloudAccountDisplay } from "./cloud-account";
 import { LocalRecoveryDispatch } from "./local-recovery-dispatch";
@@ -109,6 +109,21 @@ type StoredPluginData = Record<string, unknown>;
 
 function isRecord(value: unknown): value is StoredPluginData {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[\r\n\0]/.test(value)) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 8192) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
 }
 
 function isSyncContentMode(value: unknown): value is SyncContentMode {
@@ -367,13 +382,22 @@ export default class BijiSyncPlugin extends Plugin {
   }
   setDesktopEnabled(value: boolean) { return setDesktopEnabled(this, value); }
   async enableSourcePropertiesTemplate():Promise<void> {
-    if(this.settings.sourcePropertiesTemplateInitialized)return;
+    const initialized=this.settings.sourcePropertiesTemplateInitialized===true;
+    const sourceNoteInitialized=this.settings.sourceNotePropertyInitialized===true;
+    if(initialized&&sourceNoteInitialized)return;
     const before=this.settings.frontmatterTemplate;
-    const next=withSourcePropertyTemplate(before.trim()?before:NEW_DEFAULT_FRONTMATTER_TEMPLATE);
+    const base=before.trim()?before:NEW_DEFAULT_FRONTMATTER_TEMPLATE;
+    const next=initialized?withSourceNotePropertyTemplate(base):withSourcePropertyTemplate(base);
     this.settings.frontmatterTemplate=next;
     this.settings.sourcePropertiesTemplateInitialized=true;
+    this.settings.sourceNotePropertyInitialized=true;
     try{await this.saveSettings();this.app?.workspace?.trigger('clip2md:source-property-template-changed');}
-    catch(error){if(this.settings.frontmatterTemplate===next)this.settings.frontmatterTemplate=before;this.settings.sourcePropertiesTemplateInitialized=false;throw error;}
+    catch(error){
+      if(this.settings.frontmatterTemplate===next)this.settings.frontmatterTemplate=before;
+      this.settings.sourcePropertiesTemplateInitialized=initialized;
+      this.settings.sourceNotePropertyInitialized=sourceNoteInitialized;
+      throw error;
+    }
   }
   private unloading = false;
   isLocalRetryCurrent(key:string):boolean {return !this.unloading && this.settings.apiKey===key;}
@@ -2608,7 +2632,7 @@ export default class BijiSyncPlugin extends Plugin {
     ]) {
       if (data[key] !== undefined && typeof data[key] !== "string") return true;
     }
-    for (const key of ["syncOnStart", "preventReimportAfterLocalRemoval", "localFilterOnlyStarred"]) {
+    for (const key of ["syncOnStart", "preventReimportAfterLocalRemoval", "localFilterOnlyStarred", "stripDouyinTitleHashtags"]) {
       if (data[key] !== undefined && typeof data[key] !== "boolean")
         return true;
     }
@@ -2741,7 +2765,7 @@ export default class BijiSyncPlugin extends Plugin {
     if(response.status!==200||!isRecord(data)||data.id!==taskId||typeof data.url!=='string'||typeof data.created_at!=='string')
       throw new Error('无法取得任务资料以确定主笔记目录，请稍后重试');
     const text=(name:string)=>typeof data[name]==='string'?String(data[name]):null;
-    return this.syncService.folderForTask({id:taskId,url:data.url,status:typeof data.status==='string'?data.status:'',
+    return this.syncService.folderForTask({id:taskId,url:data.url,resolved_url:text('resolved_url'),status:typeof data.status==='string'?data.status:'',
       created_at:data.created_at,updated_at:data.created_at,title:text('title'),display_title:text('display_title'),
       source_title:text('source_title'),source_date:text('source_date'),source_description:null,summary:null,
       note_markdown_content:text('note_markdown_content'),source_markdown_content:text('source_markdown_content'),
@@ -2824,7 +2848,8 @@ export default class BijiSyncPlugin extends Plugin {
         if(localNames.length) {
           const state=this.companion?.snapshot(), scope=await this.companion?.bindingScope();
           if(state?.enabled && state.prepareTemplateValues && scope) {
-            try {task.local_values=await state.prepareTemplateValues({bindingScope:scope,taskId:task.id,sourceUrl:task.url,revision:`${task.note_content_version}:${task.source_content_version}`,targetFolder:this.syncService.folderForTask(task)},localNames);}
+            const resolvedUrl = sanitizeHttpUrl(task.resolved_url);
+            try {task.local_values=await state.prepareTemplateValues({bindingScope:scope,taskId:task.id,sourceUrl:task.url,...(resolvedUrl?{resolvedUrl}:{}),revision:`${task.note_content_version}:${task.source_content_version}`,targetFolder:this.syncService.folderForTask(task)},localNames);}
             catch { this.warnDesktopVariables("桌面字段暂不可用，请检查该平台开关、工具和授权；云端内容继续同步。"); }
           } else { this.warnDesktopVariables("模板包含桌面变量，但扩展未开启或不可用；云端内容继续同步。"); }
           }
@@ -2999,6 +3024,13 @@ export default class BijiSyncPlugin extends Plugin {
         console.warn(`Clip2MD: 任务 ${task.id} 已跳过: ${result.reason}`);
       } else if (result.pendingAssets || result.failedAssets) {
         this.syncService.markPending(task.id);
+        if (result.filepath) {
+          try {
+            await this.companion?.taskSaved(task, result.filepath);
+          } catch {
+            console.warn("Clip2MD: 素材补充通知失败，已保留同步结果");
+          }
+        }
         counters.pending += 1;
       } else {
         this.syncService.markComplete(task.id);
@@ -3021,6 +3053,13 @@ export default class BijiSyncPlugin extends Plugin {
             imageMode !== this.settings.imageMode
           ) {
             this.syncService.markPending(task.id);
+            if (result.filepath && key === this.settings.apiKey) {
+              try {
+                await this.companion?.taskSaved(task, result.filepath);
+              } catch {
+                console.warn("Clip2MD: 素材补充通知失败，已保留同步结果");
+              }
+            }
             counters.pending += 1;
             counters.ackBlockedCount += 1;
             counters.ackBlockedReasons.add("同步设置或账号已变化，请重新同步");
@@ -3416,6 +3455,7 @@ export default class BijiSyncPlugin extends Plugin {
         !validateCustomTitle(settings.customTitleTemplate)
           ? settings.customTitleTemplate
           : "",
+      stripDouyinTitleHashtags: settings.stripDouyinTitleHashtags === true,
       apiKey: typeof settings.apiKey === "string" ? settings.apiKey : "",
       credentialId:
         typeof settings.credentialId === "number"
@@ -3433,6 +3473,7 @@ export default class BijiSyncPlugin extends Plugin {
       syncInterval: normalizedInterval,
       syncOnStart: settings.syncOnStart !== false,
       sourcePropertiesTemplateInitialized: settings.sourcePropertiesTemplateInitialized === true,
+      sourceNotePropertyInitialized: settings.sourceNotePropertyInitialized === true,
       preventReimportAfterLocalRemoval:
         settings.preventReimportAfterLocalRemoval === true,
       localFilterOnlyStarred: settings.localFilterOnlyStarred === true,

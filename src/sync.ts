@@ -1,10 +1,11 @@
 import { LOCAL_FIELDS } from './companion-protocol';
 import { slot, identifyLocalAI, updateLocalAI, localSourceChanged, LocalAIConflict } from './local-ai-document';
-import { desktopTokens, LOCAL_VARIABLES, renderLocalToken, renderLocalMedia, renderLocalTranscript, preserveLocalTemplateValues } from './desktop-variables';
+import { desktopTokens, LOCAL_VARIABLES, renderLocalToken, renderLocalMedia, renderLocalSourceNote, renderLocalTranscript, preserveLocalTemplateValues } from './desktop-variables';
 import { parseDocument, isMap, isScalar } from 'yaml';
 import { preserveLocalProperties, projectLocalProperties } from './local-properties';
 import { commentLocalLink, commentProperties, isCommentSource, savedCommentProperties, withCommentProperties, type CommentSource } from './comment-source';
-import { resolveNoteTitle } from './note-title';
+import { resolveNoteTitleDetails, type ResolvedNoteTitle } from './note-title';
+import { isDouyinTask, mergeTaskTags } from './douyin-title';
 import { appendMarkdownSuffix, sanitizePathSegment } from './filename';
 import { renderLocalPropertyValues, sourcePropertyKeys } from './property-template';
 import { sourceImageRequest } from './image-sources';
@@ -71,6 +72,7 @@ export interface SyncTask {
     ack_token?: string | null;
     ack_scope?: SyncAckScope | null;
     url: string;
+    resolved_url?: string | null;
     status: string;
     title: string | null;
     display_title?: string | null;
@@ -259,6 +261,7 @@ export function validateFrontmatterTemplate(
         filenameDateFormat: settingsOverride.filenameDateFormat || 'yyyy-MM-dd',
         titleMode: settingsOverride.titleMode || 'website',
         customTitleTemplate: settingsOverride.customTitleTemplate || '',
+        stripDouyinTitleHashtags: settingsOverride.stripDouyinTitleHashtags === true,
         template: '{{content}}',
         frontmatterTemplate: kind === 'single' ? template : '',
         dailyMergeFrontmatterTemplate: kind === 'daily' ? template : DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE,
@@ -527,6 +530,7 @@ function isSyncTask(value: unknown): value is SyncTask {
         && (value.desktop_input == null || (isRecord(value.desktop_input) && typeof value.desktop_input.id === 'string' && /^[a-f0-9]{64}$/.test(String(value.desktop_input.sha256)) && value.desktop_input.update_policy === 'ai-only' && Number.isSafeInteger(value.desktop_input.source_version)))
         && (value.ai_title === undefined || isNullableString(value.ai_title))
         && (value.display_title === undefined || isNullableString(value.display_title))
+        && (value.resolved_url === undefined || isNullableString(value.resolved_url))
         && (value.duration_seconds === null || typeof value.duration_seconds === 'number')
         && (value.ack_token === undefined || isNullableString(value.ack_token))
         && (value.ack_scope == null || (isRecord(value.ack_scope)
@@ -1270,6 +1274,7 @@ export class SyncService {
                 imageMode: this.settings.imageMode,
                 titleMode: this.settings.titleMode,
                 customTitleTemplate: this.settings.customTitleTemplate || '',
+                ...(this.settings.stripDouyinTitleHashtags ? { stripDouyinTitleHashtags: true } : {}),
                 filenameDateFormat: this.settings.filenameDateFormat || 'yyyy-MM-dd',
                 template,
                 frontmatterTemplate: mode === 'single' ? (this.settings.frontmatterTemplate || '') : '',
@@ -2621,7 +2626,7 @@ export class SyncService {
         const metadata = encodeURIComponent(JSON.stringify({
             title,
             url: task.url || undefined,
-            tags: normalizeTaskTagNames(task.tags),
+            tags: this.getTaskTags(task),
         }));
         return [
             `<!-- clip2md-task-start:${taskId} -->`,
@@ -2942,7 +2947,8 @@ export class SyncService {
     private generateFrontmatter(task: SyncTask, title: string): string {
         const template = this.settings.frontmatterTemplate;
         const createdAt = formatBeijingDateTime(task.created_at);
-        const normalizedTags = normalizeTaskTagNames(task.tags);
+        const titleDetails = this.getNoteTitleDetails(task);
+        const normalizedTags = this.getTaskTags(task);
         const tagsValue = normalizedTags.length > 0
             ? `[${normalizedTags.map(tag => JSON.stringify(tag)).join(', ')}]`
             : '[]';
@@ -2959,10 +2965,22 @@ export class SyncService {
             if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow || doc.has('ai_entities')) return renderedYaml;
             return `${match[1]}${match[2].replace(/\r?\n$/, '')}\nai_entities: ${aiEntitiesValue}${match[3]}`;
         };
+        const appendOriginalSourceTitle = (renderedYaml: string): string => {
+            if (!titleDetails.changed || template.includes('{{source_title}}') || template.includes('{{original_title}}')) {
+                return renderedYaml;
+            }
+            const match = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n)?)$/.exec(renderedYaml);
+            if (!match) return renderedYaml;
+            const doc = parseDocument(match[2]);
+            if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow || doc.has('source_title')) {
+                return renderedYaml;
+            }
+            return `${match[1]}${match[2].replace(/\r?\n$/, '')}\nsource_title: ${JSON.stringify(titleDetails.rawTitle)}${match[3]}`;
+        };
 
         if (template && template.trim()) {
             const replacements = {
-                '{{note_title}}': JSON.stringify(this.getNoteTitle(task)).slice(1, -1),
+                '{{note_title}}': JSON.stringify(titleDetails.title).slice(1, -1),
                 '{{title}}': JSON.stringify(title).slice(1, -1),
                 '{{source_title}}': JSON.stringify(task.source_title || '').slice(1, -1),
                 '{{source_title_or_title}}': JSON.stringify(task.source_title || task.title || `untitled-${task.id}`).slice(1, -1),
@@ -2985,12 +3003,15 @@ export class SyncService {
                 task.local_values || {},
                 masked => this.replaceTemplateVariables(masked, replacements),
             );
-            return appendOptionalAiEntities(rendered);
+            return appendOriginalSourceTitle(appendOptionalAiEntities(rendered));
         }
 
         // 默认格式
         const lines: string[] = ['---'];
-        lines.push(`title: ${JSON.stringify(this.getNoteTitle(task))}`);
+        lines.push(`title: ${JSON.stringify(titleDetails.title)}`);
+        if (titleDetails.changed) {
+            lines.push(`source_title: ${JSON.stringify(titleDetails.rawTitle)}`);
+        }
         lines.push(`date: ${JSON.stringify(task.source_date || '')}`);
         lines.push(`created_at: "${createdAt}"`);
         if (task.duration_seconds) {
@@ -3018,8 +3039,20 @@ export class SyncService {
         return `${m}m`;
     }
 
+    private getNoteTitleDetails(task: SyncTask): ResolvedNoteTitle {
+        return resolveNoteTitleDetails(this.settings, task, this.getSourceLabel(task), this.formatDateForFilename(task.created_at));
+    }
+
     private getNoteTitle(task: SyncTask): string {
-        return resolveNoteTitle(this.settings, task, this.getSourceLabel(task), this.formatDateForFilename(task.created_at));
+        return this.getNoteTitleDetails(task).title;
+    }
+
+    private getTaskTags(task: SyncTask): string[] {
+        const base = normalizeTaskTagNames(task.tags);
+        if (!this.settings.stripDouyinTitleHashtags || !isDouyinTask(task)) {
+            return base;
+        }
+        return mergeTaskTags(base, this.getNoteTitleDetails(task).hashtags);
     }
 
     private renderSingleTask(task: SyncTask, body: string, strict = false): string {
@@ -3047,7 +3080,7 @@ export class SyncService {
         const sourceContentHighlighted = renderSourceContentHighlighted(sourceContent, task.highlights);
         const highlightsMarkdown = renderHighlightsMarkdown(task.highlights);
         const content = this.getContentByMode(task);
-        const tagsStr = normalizeTaskTagNames(task.tags).join(', ');
+        const tagsStr = this.getTaskTags(task).join(', ');
         const createdAt = formatBeijingDateTime(task.created_at);
 
         const replacements: Record<string,string> = {
@@ -3080,6 +3113,7 @@ export class SyncService {
             replacements[`{{${name}}}`] = value === undefined ? ''
                 : ['local_cover', 'local_media', 'local_gallery'].includes(name) ? renderLocalMedia(name, value)
                 : name === 'local_transcript' ? renderLocalTranscript(value, task.local_values?.local_media || [])
+                : name === 'local_source_note' ? renderLocalSourceNote(value)
                 : name === 'local_assets' && Array.isArray(value) ? value.map(file=>`[本地素材](/${encodeURI(file)})`).join('\n\n')
                 : name === 'local_transcript_link' ? `[本地转写](/${encodeURI(String(value))})` : String(value);
         }
@@ -3182,7 +3216,7 @@ export class SyncService {
             '{{created_at}}': createdAt,
             '{{created_date}}': this.formatDateForFilename(task.created_at),
             '{{source}}': this.getSourceLabel(task),
-            '{{tags}}': normalizeTaskTagNames(task.tags).join(', '),
+            '{{tags}}': this.getTaskTags(task).join(', '),
             '{{ai_folder}}': this.getSafeAiFolder(task),
             '{{ai_entities}}': this.getCleanAiEntities(task).map(e => this.sanitizeFilenameSegment(e)).join(', '),
             '{{ai_summary}}': this.sanitizeFilenameSegment((task.ai_one_liner || task.summary || '').trim()),

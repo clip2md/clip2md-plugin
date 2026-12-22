@@ -32,6 +32,7 @@ export const LOCAL_FIELDS = [
   "coins",
   "captured_at",
   "assets",
+  "source_note",
 ] as const;
 export type LocalField = (typeof LOCAL_FIELDS)[number];
 export type LocalProperties = Partial<Record<LocalField, string | number | string[]>>;
@@ -48,4 +49,5 @@ export const LOCAL_PROPERTY_NAMES: Record<LocalField, string> = {
   coins: "投币数",
   captured_at: "属性采集时间",
   assets: "本地素材",
+  source_note: "本地资料",
 };

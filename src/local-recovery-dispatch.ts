@@ -5,7 +5,21 @@ import { CLIP2MD_API_BASE_URL } from './config';
 import { directories, replaceStaged } from './persistent-config';
 import type { LocalRetryResult } from './companion-protocol';
 const ROOT = '/sync/obsidian/local-recovery';
-interface Job { id:string; task_id:number; instance_id:string; revision:string; source_url:string; lease_token:string; input_id?:string;run_no?:number; }
+interface Job { id:string; task_id:number; instance_id:string; revision:string; source_url:string; resolved_url?:string|null; lease_token:string; input_id?:string;run_no?:number; }
+function sanitizeHttpUrl(value: unknown): string | undefined {
+    if (typeof value !== 'string' || /[\r\n\0]/.test(value)) return undefined;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 8192) return undefined;
+    try {
+        const parsed = new URL(trimmed);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+            return undefined;
+        }
+        return trimmed;
+    } catch {
+        return undefined;
+    }
+}
 interface Draft { taskId:number; revision:string; key:string; result:LocalRetryResult; inputId?:string; submitted?:boolean; }
 interface Readiness {ready:boolean;busy:boolean;reason:string;}
 class DispatchError extends Error { constructor(readonly status:number, readonly code:string) { super(code); } }
@@ -117,7 +131,8 @@ export class LocalRecoveryDispatch {
                 stage='folder';
                 const targetFolder=await this.plugin.getRecoveryTargetFolder(job.task_id);check();
                 stage='collect';
-                const result=await runtime.prepareLocalRetry({bindingScope:scope,taskId:job.task_id,sourceUrl:job.source_url,revision:job.revision,targetFolder});check();
+                const resolvedUrl=sanitizeHttpUrl(job.resolved_url);
+                const result=await runtime.prepareLocalRetry({bindingScope:scope,taskId:job.task_id,sourceUrl:job.source_url,...(resolvedUrl?{resolvedUrl}:{}),revision:job.revision,targetFolder});check();
                 draft.result=result;
                 await this.save(file,draft);
             }

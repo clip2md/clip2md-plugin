@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseDocument } from 'yaml';
-import { applySourceProperties, propertyBindings, renderLocalPropertyValues, sourcePropertyKeys, withSourcePropertyTemplate } from './property-template';
+import { applySourceProperties, propertyBindings, readSourceProperties, renderLocalPropertyValues, sourcePropertyKeys, withSourceNotePropertyTemplate, withSourcePropertyTemplate } from './property-template';
 import { preserveLocalTemplateValues } from './desktop-variables';
 import { projectLocalProperties } from './local-properties';
 import { NEW_DEFAULT_FRONTMATTER_TEMPLATE } from './settings';
@@ -14,6 +14,7 @@ describe('editable source property templates',()=>{
         const next=withSourcePropertyTemplate(customized);
         expect(next).toContain('作者: 我指定的作者');expect(next).toContain('custom_byline: "{{local_author}}"');
         expect(next.match(/local_author/g)).toHaveLength(1);expect(next).not.toContain('clip2md_');
+        expect(next).toContain('"本地资料": {{local_source_note}}');
         expect(withSourcePropertyTemplate(next)).toBe(next);expect(sourcePropertyKeys(next)).toContain('custom_byline');
     });
     it('renders local strings, zero values and asset lists as typed and escaped YAML',()=>{
@@ -35,6 +36,48 @@ describe('editable source property templates',()=>{
         expect(props(next.content)).toMatchObject({作者:'我修改的作者',点赞数:2});expect(next.preserved).toEqual(['author']);
         const resynced=preserveLocalTemplateValues(next.content,render({local_author:'再次采集',local_likes:3}),42,{local_author:'再次采集',local_likes:3},template);
         expect(props(resynced)).toMatchObject({作者:'我修改的作者',点赞数:2});
+    });
+    it('fills initially empty [] assets on first apply, updates untouched assets, and preserves intentional user clears',()=>{
+        const initial=render({});
+        expect(props(initial).本地素材).toEqual([]);
+        expect(readSourceProperties(initial,template)).toEqual({});
+
+        const filled=applySourceProperties(initial,template,{assets:['素材/42/video.mp4']},{});
+        expect(filled.preserved).toEqual([]);
+        expect(props(filled.content).本地素材).toEqual(['素材/42/video.mp4']);
+        expect(readSourceProperties(filled.content,template).assets).toEqual(['素材/42/video.mp4']);
+
+        const refreshed=applySourceProperties(filled.content,template,{assets:['素材/42/video.mp4','素材/42/cover.jpg']},{assets:['素材/42/video.mp4']});
+        expect(refreshed.preserved).toEqual([]);
+        expect(props(refreshed.content).本地素材).toEqual(['素材/42/video.mp4','素材/42/cover.jpg']);
+
+        const cleared=filled.content.replace(/本地素材:[\s\S]*?(?=\n---)/,'本地素材: []');
+        const kept=applySourceProperties(cleared,template,{assets:['素材/42/video.mp4','素材/42/new.mp4']},{assets:['素材/42/video.mp4']});
+        expect(kept.preserved).toEqual(['assets']);
+        expect(props(kept.content).本地素材).toEqual([]);
+    });
+    it('appends only source_note via withSourceNotePropertyTemplate without clobbering edited properties and supports applying source_note',()=>{
+        const edited='---\ntitle: "{{note_title}}"\n我的作者: {{local_author}}\n---';
+        const upgraded=withSourceNotePropertyTemplate(edited);
+        expect(upgraded).toContain('我的作者: {{local_author}}');
+        expect(upgraded).toContain('"本地资料": {{local_source_note}}');
+        expect(upgraded).not.toContain('投币数');
+        expect(withSourceNotePropertyTemplate(upgraded)).toBe(upgraded);
+
+        const alreadyBound='---\ntitle: "{{note_title}}"\n资料页: {{local_source_note}}\n---';
+        expect(withSourceNotePropertyTemplate(alreadyBound)).toBe(alreadyBound);
+
+        const alreadyNamed='---\ntitle: "{{note_title}}"\n本地资料: 自定义\n---';
+        expect(withSourceNotePropertyTemplate(alreadyNamed)).toBe(alreadyNamed);
+
+        expect(()=>withSourceNotePropertyTemplate('title: no-boundaries')).toThrow('边界');
+        expect(()=>withSourceNotePropertyTemplate('---\n{title: Cloud}\n---')).toThrow('分行');
+
+        const rendered=renderLocalPropertyValues(upgraded,{},value=>value)+'\nbody';
+        expect(props(rendered).本地资料).toBeNull();
+        const applied=applySourceProperties(rendered,upgraded,{source_note:'[[Clip2MD/_local/42/本地资料|本地资料]]'},{});
+        expect(applied.preserved).toEqual([]);
+        expect(props(applied.content).本地资料).toBe('[[Clip2MD/_local/42/本地资料|本地资料]]');
     });
     it('supports user-renamed property keys and migrates edited legacy prefixed properties',()=>{
         const customized=template.replace('作者:','创作者:');

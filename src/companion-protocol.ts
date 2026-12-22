@@ -27,12 +27,13 @@ export const LOCAL_FIELDS = [
   "coins",
   "captured_at",
   "assets",
+  "source_note",
 ] as const;
 export type LocalField = (typeof LOCAL_FIELDS)[number];
 export const LOCAL_PROPERTY_NAMES: Record<LocalField,string> = {
   source_title: '来源标题', author: '作者', source_date: '发布时间', duration_seconds: '时长（秒）',
   views: '播放或阅读数', likes: '点赞数', collects: '收藏数', comments: '评论数',
-  shares: '分享数', coins: '投币数', captured_at: '属性采集时间', assets: '本地素材',
+  shares: '分享数', coins: '投币数', captured_at: '属性采集时间', assets: '本地素材', source_note: '本地资料',
 };
 export type LocalProperties = Partial<
   Record<LocalField, string | number | string[]>
@@ -47,6 +48,7 @@ export interface TaskContext {
   bindingScope: string;
   taskId: number;
   sourceUrl: string;
+  resolvedUrl?: string;
   contentVersion: string;
   notePath: string;
   daily: boolean;
@@ -140,6 +142,7 @@ export interface LocalRetryContext {
   bindingScope: string;
   taskId: number;
   sourceUrl: string;
+  resolvedUrl?: string;
   revision: string;
 }
 export interface LocalRetryResult {
@@ -191,16 +194,20 @@ const isBoundedText = (value: unknown, max: number): value is string =>
   !Array.from(value).some(character => [0, 10, 13].includes(character.charCodeAt(0)));
 const isVaultPath = (value: unknown, max = 2048): value is string =>
   isBoundedText(value, max) && !value.startsWith("/") && !value.includes("\\") && !value.split("/").some(segment => segment === "" || segment === "." || segment === "..");
+const isHttpUrl = (value: unknown): value is string => {
+  if (!isBoundedText(value, 8192)) return false;
+  try {
+    const parsed = new URL(value);
+    return ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password;
+  } catch { return false; }
+};
 export function isTaskContext(value: unknown): value is TaskContext {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   if (["commentFolder","noteTitle","sourceTitle","createdAt","sourceDate","contentSource"].some(key=>v[key]!==undefined && !isBoundedText(v[key], 1024))) return false;
   if (v.cloudStatus !== undefined && !["success","failed","pending","unknown"].includes(v.cloudStatus as string)) return false;
-  try {
-    if (!isBoundedText(v.sourceUrl, 8192)) return false;
-    const source = new URL(v.sourceUrl);
-    if (!['https:', 'http:'].includes(source.protocol) || source.username || source.password) return false;
-  } catch { return false; }
+  if (!isHttpUrl(v.sourceUrl)) return false;
+  if (v.resolvedUrl !== undefined && !isHttpUrl(v.resolvedUrl)) return false;
   return (
     typeof v.bindingScope === "string" &&
     /^[a-f0-9]{64}$/.test(v.bindingScope) &&
@@ -236,7 +243,9 @@ export function validateProperties(value: unknown): value is LocalProperties {
             Number.isFinite(v) &&
             v >= 0 &&
             (key === "duration_seconds" || Number.isSafeInteger(v))
-          : typeof v === "string" && v.length <= 10000),
+          : key === "source_note"
+            ? typeof v === "string" && v.length <= 4096 && !/[\r\n]/.test(v)
+            : typeof v === "string" && v.length <= 10000),
   );
 }
 
@@ -244,7 +253,7 @@ export function isLocalRetryContext(value: unknown): value is LocalRetryContext 
   if(!value||typeof value!=='object')return false;
   const v=value as Record<string,unknown>;
   if(v.targetFolder!==undefined&&!isVaultPath(v.targetFolder))return false;
-  if(!isBoundedText(v.sourceUrl, 8192))return false;
-  try {const url=new URL(v.sourceUrl);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)return false;}catch{return false;}
+  if(!isHttpUrl(v.sourceUrl))return false;
+  if(v.resolvedUrl!==undefined&&!isHttpUrl(v.resolvedUrl))return false;
   return typeof v.bindingScope==='string'&&/^[a-f0-9]{64}$/.test(v.bindingScope)&&Number.isSafeInteger(v.taskId)&&Number(v.taskId)>0&&isBoundedText(v.revision, 128)&&/^(?:[a-f0-9]{64}|\d+:\d+)$/.test(v.revision);
 }

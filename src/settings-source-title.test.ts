@@ -513,6 +513,22 @@ describe('unified note content settings', () => {
         expect(plugin.saveSettings).toHaveBeenCalledOnce();
     });
 
+    it('renders and saves the Douyin hashtag stripping toggle in note title settings', async () => {
+        const { tab, plugin, container } = settingsPage();
+        tab['renderAdvancedContent'](container);
+        const setting = Array.from(container.querySelectorAll('.setting-item'))
+            .find(element => element.querySelector('.setting-item-name')?.textContent === '去除抖音标题中的 #话题 标签');
+        const toggle = setting?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+
+        expect(toggle?.checked).toBe(false);
+        toggle!.checked = true;
+        toggle!.dispatchEvent(new Event('change'));
+        await Promise.resolve();
+
+        expect(plugin.settings.stripDouyinTitleHashtags).toBe(true);
+        expect(plugin.saveSettings).toHaveBeenCalledOnce();
+    });
+
     it('describes source title support in paths and shows it in the folder and filename preview', () => {
         const { tab, plugin, container } = settingsPage();
         plugin.settings.targetFolder = 'Clip2MD/{{source_title}}';

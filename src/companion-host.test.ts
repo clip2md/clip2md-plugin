@@ -9,7 +9,8 @@ import {
   type TaskContext,
 } from "./companion-protocol";
 import { readLocalProperties } from "./local-properties";
-import type BijiSyncPlugin from "./main";
+import { renderLocalSourceNote } from "./desktop-variables";
+import BijiSyncPlugin from "./main";
 const favoriteMocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock('obsidian', async original => ({ ...await original<Record<string, unknown>>(), requestUrl: favoriteMocks.request }));
 class Bus {
@@ -235,11 +236,22 @@ describe("independent plugin bridge", () => {
     });
     f.close();
   });
-  it("writes native media embeds into the local variable body markers", async () => {
+  it("writes native media embeds with blank-line spacing, transcript links, and source note links into body markers", async () => {
     const f = fixture();
     f.files.set(
       "Notes/a.md",
-      "---\ntitle: Original\nurl: https://example.test/post\n---\n<!-- biji-task-id:42 -->\n<!-- clip2md-local-variable:v1:42:local_media:0 --><!-- /clip2md-local-variable:42:local_media:0 -->",
+      [
+        "---",
+        "title: Original",
+        "url: https://example.test/post",
+        "---",
+        "<!-- biji-task-id:42 -->",
+        "<!-- clip2md-local-variable:v1:42:local_media:0 --><!-- /clip2md-local-variable:42:local_media:0 -->",
+        "<!-- clip2md-local-variable:v1:42:local_cover:1 --><!-- /clip2md-local-variable:42:local_cover:1 -->",
+        "<!-- clip2md-local-variable:v1:42:local_gallery:2 --><!-- /clip2md-local-variable:42:local_gallery:2 -->",
+        "<!-- clip2md-local-variable:v1:42:local_transcript:3 --><!-- /clip2md-local-variable:42:local_transcript:3 -->",
+        "<!-- clip2md-local-variable:v1:42:local_source_note:4 --><!-- /clip2md-local-variable:42:local_source_note:4 -->",
+      ].join("\n"),
     );
     await f.host.start();
     const context = (await f.bridge().listTasks())[0];
@@ -249,12 +261,195 @@ describe("independent plugin bridge", () => {
       previous: {},
       localValues: {
         local_media: ["aaa/42/video.mp4", "aaa/42/audio.m4a"],
+        local_cover: "",
+        local_gallery: ["aaa/42/pic 1.png"],
+        local_transcript: "[00:01:05] 你好世界",
+        local_source_note: "Clip2MD/_local/42/本地资料.md",
       },
     });
     expect(result.status).toBe("applied");
-    expect(f.files.get("Notes/a.md")).toContain("![[aaa/42/video.mp4]]");
-    expect(f.files.get("Notes/a.md")).toContain("![[aaa/42/audio.m4a]]");
+    const updated = f.files.get("Notes/a.md")!;
+    expect(updated).toContain(
+      "<!-- clip2md-local-variable:v1:42:local_media:0 -->\n\n![[aaa/42/video.mp4]]\n\n![[aaa/42/audio.m4a]]\n\n<!-- /clip2md-local-variable:42:local_media:0 -->",
+    );
+    expect(updated).toContain(
+      "<!-- clip2md-local-variable:v1:42:local_cover:1 --><!-- /clip2md-local-variable:42:local_cover:1 -->",
+    );
+    expect(updated).toContain(
+      "<!-- clip2md-local-variable:v1:42:local_gallery:2 -->\n\n![](</aaa/42/pic%201.png>)\n\n<!-- /clip2md-local-variable:42:local_gallery:2 -->",
+    );
+    expect(updated).toContain(
+      "<!-- clip2md-local-variable:v1:42:local_transcript:3 -->[00:01:05](</aaa/42/video.mp4#t=65>) 你好世界<!-- /clip2md-local-variable:42:local_transcript:3 -->",
+    );
+    expect(updated).toContain(
+      "<!-- clip2md-local-variable:v1:42:local_source_note:4 -->[[Clip2MD/_local/42/本地资料|本地资料]]<!-- /clip2md-local-variable:42:local_source_note:4 -->",
+    );
+
+    expect(renderLocalSourceNote("[[Notes/资料|资料页]]")).toBe("[[Notes/资料|资料页]]");
+    expect(renderLocalSourceNote("../secret.md")).toBe("");
+    expect(renderLocalSourceNote("[[../secret|bad]]")).toBe("");
+    expect(renderLocalSourceNote("/etc/passwd")).toBe("");
+    expect(renderLocalSourceNote("https://evil.test/a.md")).toBe("");
+    expect(renderLocalSourceNote("Notes/a\nb.md")).toBe("");
     f.close();
+  });
+  it("forwards validated resolved_url, sanitizes multiline/long titles, and logs taskSaved emit and skip reasons", async () => {
+    const f = fixture();
+    const log = vi.fn();
+    Object.assign(f.plugin, { logger: { log } });
+    await f.host.start();
+    const emitted: TaskContext[] = [];
+    f.bus.on(BRIDGE_EVENTS.saved, (ctx) => emitted.push(ctx as TaskContext));
+
+    const longMultilineTitle = `第一行标题\n第二行标题\r\n${"长".repeat(1200)}`;
+    await f.host.taskSaved(
+      {
+        id: 42,
+        status: "SUCCESS",
+        url: "https://v.douyin.com/short123/",
+        resolved_url: "https://www.douyin.com/video/7123456789012345678",
+        title: longMultilineTitle,
+        source_title: "原站标题\r\n第二行\0尾部",
+        created_at: "2026-12-22T01:00:00Z\n",
+        source_date: "2026-12-21\r\n",
+        content_source: "douyin\n",
+        note_content_version: 2,
+        source_content_version: 3,
+      } as never,
+      "Notes/a.md",
+    );
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].resolvedUrl).toBe("https://www.douyin.com/video/7123456789012345678");
+    expect(emitted[0].noteTitle).not.toMatch(/[\r\n\0]/);
+    expect(emitted[0].noteTitle!.length).toBeLessThanOrEqual(1024);
+    expect(emitted[0].sourceTitle).toBe("原站标题 第二行 尾部");
+    expect(emitted[0].contentSource).toBe("douyin");
+    expect(log).toHaveBeenCalledWith("bridge.task_saved", { taskId: 42, daily: false });
+
+    // Invalid resolved_url is dropped without discarding the TaskContext
+    await f.host.taskSaved(
+      {
+        id: 42,
+        status: "SUCCESS",
+        url: "https://v.douyin.com/short123/",
+        resolved_url: "https://user:secret@douyin.com/video/1",
+        title: "正常标题",
+        note_content_version: 2,
+        source_content_version: 4,
+      } as never,
+      "Notes/a.md",
+    );
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]).not.toHaveProperty("resolvedUrl");
+
+    // Multiline YAML title in note file is sanitized during validateResolved
+    f.files.set(
+      "Notes/a.md",
+      "---\ntitle: |\n  第一行\n  第二行\nurl: https://v.douyin.com/short123/\n---\n<!-- biji-task-id:42 -->\nBody",
+    );
+    const resolved = await f.bridge().resolveTask(42);
+    expect(resolved?.noteTitle).toBe("第一行 第二行");
+
+    // Skip reasons are logged cleanly without secrets/URLs
+    log.mockClear();
+    await f.host.taskSaved({ id: 101, status: "SUCCESS", url: "" } as never, "Notes/a.md");
+    await f.host.taskSaved({ id: 102, status: "PENDING", url: "https://example.test/?token=secret" } as never, "Notes/a.md");
+    await f.host.taskSaved({ id: 103, status: "SUCCESS", url: "https://example.test/?token=secret" } as never, "Notes/missing.md");
+    await f.host.taskSaved({ id: 104, status: "SUCCESS", url: "javascript:alert(1)", note_content_version: 1, source_content_version: 1 } as never, "Notes/a.md");
+    f.host.stop();
+    await f.host.taskSaved({ id: 105, status: "SUCCESS", url: "https://example.test/post" } as never, "Notes/a.md");
+
+    expect(log).toHaveBeenCalledWith("bridge.task_saved_skipped", { taskId: 101, reason: "no_url" });
+    expect(log).toHaveBeenCalledWith("bridge.task_saved_skipped", { taskId: 102, reason: "status_not_success" });
+    expect(log).toHaveBeenCalledWith("bridge.task_saved_skipped", { taskId: 103, reason: "file_missing" });
+    expect(log).toHaveBeenCalledWith("bridge.task_saved_skipped", { taskId: 104, reason: "invalid_context" });
+    expect(log).toHaveBeenCalledWith("bridge.task_saved_skipped", { taskId: 105, reason: "inactive" });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("secret");
+    f.close();
+  });
+  it("triggers source property upgrade when companion enables and sourceNotePropertyInitialized is false", async () => {
+    const f = fixture();
+    const enableSourcePropertiesTemplate = vi.fn(async () => {});
+    Object.assign(f.plugin, { enableSourcePropertiesTemplate });
+    Object.assign(f.plugin.settings, {
+      sourcePropertiesTemplateInitialized: true,
+      sourceNotePropertyInitialized: false,
+    });
+    await f.host.start();
+    f.bus.trigger(BRIDGE_EVENTS.state, { version: 1, available: true, enabled: true, deployment: "integrated", message: "ready" });
+    expect(enableSourcePropertiesTemplate).toHaveBeenCalledOnce();
+    f.close();
+  });
+  it("notifies companion.taskSaved even when remote images have pendingAssets or failedAssets and forwards resolvedUrl to prepareTemplateValues", async () => {
+    Platform.isDesktopApp = true;
+    const plugin = Object.create(BijiSyncPlugin.prototype) as BijiSyncPlugin;
+    const prepareTemplateValues = vi.fn(async () => ({ local_author: "作者" }));
+    const taskSaved = vi.fn(async () => {});
+    const scope = "b".repeat(64);
+    Object.assign(plugin, {
+      settings: {
+        apiKey: "test-key",
+        targetFolder: "Clip2MD",
+        template: "{{content}} {{local_author}}",
+        frontmatterTemplate: '---\ntitle: "{{note_title}}"\n---',
+        syncContentMode: "full",
+        imageMode: "local",
+      },
+      app: { vault: {} },
+      localState: { unresolvedTaskIds: [] },
+      companion: {
+        snapshot: () => ({ enabled: true, prepareTemplateValues }),
+        bindingScope: async () => scope,
+        taskSaved,
+      },
+      syncService: {
+        folderForTask: () => "Clip2MD",
+        renderToVault: vi.fn(async () => ({
+          filepath: "Clip2MD/note.md",
+          skipped: false,
+          pendingAssets: true,
+          failedAssets: false,
+        })),
+        markPending: vi.fn(),
+        markComplete: vi.fn(),
+      },
+      syncAckQueue: {
+        remove: vi.fn(async () => {}),
+        enqueue: vi.fn(async () => {}),
+        flush: vi.fn(async () => {}),
+      },
+      updateSyncProgress: vi.fn(),
+      recordBlockedAck: vi.fn(),
+      persistSyncState: vi.fn(async () => {}),
+    });
+    const counters = {
+      total: 1, pages: 1, processed: 0, succeeded: 0, pending: 0, ignored: 0,
+      skipped: 0, filtered: 0, keptLocal: 0, failed: 0, ackBlockedCount: 0, ackBlockedReasons: new Set<string>(),
+    };
+    const task = {
+      id: 77,
+      url: "https://v.douyin.com/abc/",
+      resolved_url: "https://www.douyin.com/video/7777777777",
+      status: "SUCCESS",
+      title: "视频标题",
+      note_content_version: 1,
+      source_content_version: 2,
+    };
+    await plugin["processTasks"]([task as never], counters);
+    expect(prepareTemplateValues).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bindingScope: scope,
+        taskId: 77,
+        sourceUrl: "https://v.douyin.com/abc/",
+        resolvedUrl: "https://www.douyin.com/video/7777777777",
+        revision: "1:2",
+        targetFolder: "Clip2MD",
+      }),
+      ["local_author"],
+    );
+    expect(taskSaved).toHaveBeenCalledWith(task, "Clip2MD/note.md");
+    expect(counters.pending).toBe(1);
   });
   it("rejects stale binding, source and content version, and refuses unknown fields", async () => {
     const f = fixture();

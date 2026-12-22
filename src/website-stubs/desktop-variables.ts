@@ -35,6 +35,7 @@ export function removeDesktopTokens(template: string, yaml = false): string {
   return `${match[1]}${restore(doc.toString()).trimEnd()}${match[3]}${strip(match[4])}`;
 }
 export const renderLocalMedia = (_name: string, _value: unknown): string => "";
+export const renderLocalSourceNote = (_value: unknown): string => "";
 export const renderLocalToken = (_name: string, _taskId: number, _index: number, value: string): string => value;
 export const renderLocalTranscript = (value: unknown, _media: unknown): string => typeof value === "string" ? value : "";
 export const preserveLocalTemplateValues = (_before: string, after: string, _taskId: number, _values: unknown, _template: string): string => after;

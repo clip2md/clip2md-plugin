@@ -31,6 +31,7 @@ export async function setDesktopEnabled(plugin: BijiSyncPlugin, enabled: boolean
             .addButton(b => b.setButtonText('关闭并清理模板字段').setDestructive().onClick(() => {
             void (async () => {
                 const beforeInitialized=plugin.settings.sourcePropertiesTemplateInitialized;
+                const beforeSourceNoteInitialized=plugin.settings.sourceNotePropertyInitialized;
                 const before = Object.fromEntries(TEMPLATE_KEYS.map(key => [key, plugin.settings[key]]));
                 const cleaned = Object.fromEntries(TEMPLATE_KEYS.map(key => [key, removeDesktopTokens(plugin.settings[key] || '', key.includes('rontmatter'))]));
                 const backup = `${plugin.app.vault.configDir}/clip2md/settings/desktop-template-backup-${Date.now()}.json`;
@@ -43,11 +44,13 @@ export async function setDesktopEnabled(plugin: BijiSyncPlugin, enabled: boolean
                 try {
                     Object.assign(plugin.settings, cleaned);
                     plugin.settings.sourcePropertiesTemplateInitialized=false;
+                    plugin.settings.sourceNotePropertyInitialized=false;
                     await plugin.saveSettings();
                 }
                 catch (error) {
                     Object.assign(plugin.settings, before);
                     plugin.settings.sourcePropertiesTemplateInitialized=beforeInitialized;
+                    plugin.settings.sourceNotePropertyInitialized=beforeSourceNoteInitialized;
                     if (wasEnabled)
                         await runtime?.setEnabled?.(true);
                     throw error;

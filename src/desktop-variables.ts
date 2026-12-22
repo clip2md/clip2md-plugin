@@ -5,7 +5,7 @@ const LOCAL_FIELD_LABELS: Record<`local_${LocalField}`, string> = {
     local_source_title: '原站标题', local_author: '原站作者', local_source_date: '原站发布时间',
     local_duration_seconds: '时长（秒）', local_views: '播放／阅读数', local_likes: '点赞数',
     local_collects: '收藏数', local_comments: '评论数', local_shares: '分享数', local_coins: '投币数',
-    local_captured_at: '本地采集时间', local_assets: '本地素材链接',
+    local_captured_at: '本地采集时间', local_assets: '本地素材链接', local_source_note: '本地资料页',
 };
 export const LOCAL_VARIABLES: Record<string, string> = {
     ...LOCAL_FIELD_LABELS,
@@ -29,6 +29,7 @@ export const LOCAL_VARIABLE_DESCRIPTIONS: Record<string, string> = {
     local_coins: '采集时作品的投币数量，主要用于 B 站。',
     local_captured_at: '本机采集来源信息的时间，并非作品发布时间。',
     local_assets: '已保存到知识库的视频、音频、图片等素材链接列表。',
+    local_source_note: '指向知识库中本地资料页（素材、评论、转写等汇总笔记）的双向链接。',
     local_transcript: '本地获取的字幕或语音转写正文；带 [时:分:秒] 时间段时，点击时间可打开播放器并跳到该起点。',
     local_transcript_link: '指向知识库中转写笔记的 Markdown 链接。',
     local_transcript_language: '本地转写的语言设置；auto 表示自动识别。',
@@ -51,6 +52,23 @@ export function renderLocalMedia(name: string, value: string | number | string[]
     return name === 'local_media'
         ? selected.map(path => `![[${path}]]`).join('\n\n')
         : selected.map(path => `![](<${'/' + path.split('/').map(encodeURIComponent).join('/')}>)`).join('\n\n');
+}
+function isSafeVaultTarget(target: string): boolean {
+    if (!target || target.includes('\\') || /^(?:[a-z][a-z\d+.-]*:|\/)/i.test(target)) return false;
+    return !target.split('/').some(segment => !segment || segment === '.' || segment === '..');
+}
+export function renderLocalSourceNote(value: string | number | string[]): string {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (!trimmed || Array.from(trimmed).some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)) return '';
+    const wikiMatch = /^\[\[([^[\]]+)\]\]$/.exec(trimmed);
+    if (wikiMatch) {
+        const target = wikiMatch[1].split('|')[0].trim();
+        return isSafeVaultTarget(target) ? trimmed : '';
+    }
+    if (/[[\]|]/.test(trimmed) || !isSafeVaultTarget(trimmed)) return '';
+    const clean = trimmed.replace(/\.md$/i, '');
+    return clean ? `[[${clean}|本地资料]]` : '';
 }
 function timestampSeconds(value: string): number | null {
     const parts = value.replace(/[,.]\d+$/, '').split(':').map(Number);

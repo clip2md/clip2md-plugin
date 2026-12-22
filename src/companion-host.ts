@@ -11,7 +11,7 @@ import {
   readLocalProperties,
   withLocalProperties,
 } from "./local-properties";
-import { renderLocalMedia } from "./desktop-variables";
+import { renderLocalMedia, renderLocalSourceNote, renderLocalTranscript } from "./desktop-variables";
 import { hasTaskId } from './task-id';
 import {
   BRIDGE_EVENTS,
@@ -27,6 +27,27 @@ import {
 import { FavoriteLinkImporter } from './favorite-import';
 const CONTEXT_KEY = "clip2md-companion-contexts-v1";
 const OWNERS_KEY = "clip2md-companion-task-owners-v1";
+
+function sanitizeBoundedText(value: unknown, max = 1024): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(/[\r\n\0]+/g, " ").trim().slice(0, max).trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function sanitizeHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[\r\n\0]/.test(value)) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 8192) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Optional companion bridge. No Node/Electron or cloud credentials cross this interface. */
 export class CompanionHost {
@@ -116,7 +137,7 @@ export class CompanionHost {
         if (BUILD_CHANNEL === "website" && (!state || typeof state !== "object" || (state as CompanionState).deployment !== "integrated")) return;
         if (state && typeof state === "object" && "version" in state)
           this.companion = (state as CompanionState).version === BRIDGE_VERSION ? state as CompanionState : {version:BRIDGE_VERSION,available:false,enabled:false,message:"桌面协议不兼容，请更新插件"};
-        if(this.companion?.enabled&&!p.settings.sourcePropertiesTemplateInitialized)
+        if(this.companion?.enabled&&(!p.settings.sourcePropertiesTemplateInitialized||!p.settings.sourceNotePropertyInitialized))
           void p.enableSourcePropertiesTemplate?.().catch(()=>p.logger?.log('source_properties.template_failed',{},'warn'));
         p.notifyDesktopVariableAvailability?.();
         p.clientInfoChanged();
@@ -166,34 +187,53 @@ export class CompanionHost {
       : "";
   }
   async taskSaved(task: SyncTask, notePath: string): Promise<void> {
-    if (!this.alive || !task.url || task.status !== "SUCCESS") return;
+    if (!this.alive) {
+      this.plugin.logger?.log("bridge.task_saved_skipped", { taskId: task.id, reason: "inactive" });
+      return;
+    }
+    if (!task.url) {
+      this.plugin.logger?.log("bridge.task_saved_skipped", { taskId: task.id, reason: "no_url" });
+      return;
+    }
+    if (task.status !== "SUCCESS") {
+      this.plugin.logger?.log("bridge.task_saved_skipped", { taskId: task.id, reason: "status_not_success" });
+      return;
+    }
     const file = this.plugin.app.vault.getFileByPath(notePath);
-    if (!(file instanceof TFile)) return;
+    if (!(file instanceof TFile)) {
+      this.plugin.logger?.log("bridge.task_saved_skipped", { taskId: task.id, reason: "file_missing" });
+      return;
+    }
+    const noteTitle =
+      sanitizeBoundedText(task.title) ??
+      sanitizeBoundedText(task.source_title) ??
+      sanitizeBoundedText(file.basename);
+    const sourceTitle = sanitizeBoundedText(task.source_title);
+    const createdAt = sanitizeBoundedText(task.created_at);
+    const sourceDate = sanitizeBoundedText(task.source_date);
+    const contentSource = sanitizeBoundedText(task.content_source);
+    const resolvedUrl = sanitizeHttpUrl(task.resolved_url);
     const context: TaskContext = {
-      noteTitle: task.title || task.source_title || file.basename,
+      ...(noteTitle ? { noteTitle } : {}),
       bindingScope: await this.scope(),
       taskId: task.id,
       sourceUrl: task.url,
+      ...(resolvedUrl ? { resolvedUrl } : {}),
       contentVersion: `${task.note_content_version}:${task.source_content_version}`,
       notePath,
       daily: (await this.plugin.app.vault.read(file)).includes(
         `<!-- clip2md-task-start:${task.id} -->`,
       ),
       cloudStatus: task.status === 'SUCCESS' ? 'success' : task.status === 'FAILED' || task.status === 'ERROR' ? 'failed' : 'pending',
-      ...(typeof task.source_title === "string" && task.source_title.length > 0
-        ? { sourceTitle: task.source_title }
-        : {}),
-      ...(typeof task.created_at === "string" && task.created_at.length > 0
-        ? { createdAt: task.created_at }
-        : {}),
-      ...(typeof task.source_date === "string" && task.source_date.length > 0
-        ? { sourceDate: task.source_date }
-        : {}),
-      ...(typeof task.content_source === "string" && task.content_source.length > 0
-        ? { contentSource: task.content_source }
-        : {}),
+      ...(sourceTitle ? { sourceTitle } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      ...(sourceDate ? { sourceDate } : {}),
+      ...(contentSource ? { contentSource } : {}),
     };
-    if (!isTaskContext(context)) return;
+    if (!isTaskContext(context)) {
+      this.plugin.logger?.log("bridge.task_saved_skipped", { taskId: task.id, reason: "invalid_context" });
+      return;
+    }
     this.owners[task.id] = context.bindingScope;
     this.plugin.app.saveLocalStorage(OWNERS_KEY, this.owners);
     this.contexts = [
@@ -208,6 +248,7 @@ export class CompanionHost {
     ];
     this.plugin.app.saveLocalStorage(CONTEXT_KEY, this.contexts);
     this.emit(BRIDGE_EVENTS.saved, context);
+    this.plugin.logger?.log("bridge.task_saved", { taskId: task.id, daily: context.daily });
   }
   private matches(content: string, context: TaskContext): boolean {
     return context.daily
@@ -310,20 +351,21 @@ export class CompanionHost {
         ))
       : context.contentVersion;
     const yaml=header?parseDocument(header[1]):null;
-    const noteTitle=typeof yaml?.get('title')==='string'?String(yaml.get('title')):context.noteTitle||notePath.split('/').pop()!.replace(/\.md$/,'');
+    const noteTitle=sanitizeBoundedText(yaml?.get('title'))??sanitizeBoundedText(context.noteTitle)??sanitizeBoundedText(notePath.split('/').pop()!.replace(/\.md$/,''));
     let commentFolder=notePath.split('/').slice(0,-1).join('/');
     if(this.plugin.syncService.folderForLocalComments) {
-      const task={...this.plugin.syncService.createPreviewTask(),id:context.taskId,url:context.sourceUrl,title:noteTitle,
-        source_title:context.sourceTitle||noteTitle,created_at:context.createdAt||(typeof yaml?.get('created_at')==='string'?String(yaml.get('created_at')):new Date(this.plugin.app.vault.getFileByPath(notePath)?.stat?.ctime||0).toISOString()),
+      const task={...this.plugin.syncService.createPreviewTask(),id:context.taskId,url:context.sourceUrl,title:noteTitle||'',
+        source_title:context.sourceTitle||noteTitle||'',created_at:context.createdAt||(typeof yaml?.get('created_at')==='string'?String(yaml.get('created_at')):new Date(this.plugin.app.vault.getFileByPath(notePath)?.stat?.ctime||0).toISOString()),
         source_date:context.sourceDate||(typeof yaml?.get('date')==='string'?String(yaml.get('date')):null),content_source:context.contentSource||'web',subscription_context:documentMetadata(content)||undefined};
       commentFolder=this.plugin.syncService.folderForLocalComments(task,notePath);
     }
+    const safeCommentFolder = sanitizeBoundedText(commentFolder);
     return {
       ...context,
       notePath,
       contentVersion,
-      noteTitle,
-      ...(commentFolder ? { commentFolder } : {}),
+      ...(noteTitle ? { noteTitle } : {}),
+      ...(safeCommentFolder ? { commentFolder: safeCommentFolder } : {}),
     };
   }
   private async favoriteTasks(): Promise<Array<Pick<TaskContext, 'taskId' | 'sourceUrl' | 'cloudStatus'>>> {
@@ -444,10 +486,19 @@ export class CompanionHost {
       const value = values[name];
       const rendered = ["local_cover", "local_media", "local_gallery"].includes(name)
         ? renderLocalMedia(name, value)
+        : name === "local_transcript"
+          ? renderLocalTranscript(value, values.local_media || [])
+        : name === "local_source_note"
+          ? renderLocalSourceNote(value)
         : name === "local_assets" && Array.isArray(value)
           ? value.map(file => `[本地素材](/${encodeURI(file)})`).join("\n\n")
-          : String(value ?? "");
-      return `${start}${rendered}${end}`;
+        : name === "local_transcript_link"
+          ? (String(value ?? "").trim() ? `[本地转写](/${encodeURI(String(value))})` : "")
+        : String(value ?? "");
+      const body = rendered && ["local_cover", "local_media", "local_gallery"].includes(name)
+        ? `\n\n${rendered}\n\n`
+        : rendered;
+      return `${start}${body}${end}`;
     });
   }
   private showStatus(): void {

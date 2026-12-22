@@ -1,4 +1,4 @@
-import { isAlias, isMap, isScalar, parseDocument, visit } from 'yaml';
+import { isAlias, isCollection, isMap, isScalar, parseDocument, visit } from 'yaml';
 import { LOCAL_FIELDS, LOCAL_PROPERTY_NAMES, type LocalField, type LocalProperties } from './companion-protocol';
 import { readLocalProperties, withNamedLocalProperties } from './local-properties';
 
@@ -6,6 +6,13 @@ export interface PropertyBinding { key:string; names:string[]; field?:LocalField
 const token=/\{\{([a-z_]+)\}\}/g;
 const localName=(name:string)=>name.startsWith('local_');
 const body=(template:string)=>template.replace(/^\uFEFF?---\r?\n/,'').replace(/\r?\n---[ \t]*(?:\r?\n)?$/,'');
+const readDocValue=(doc:ReturnType<typeof parseDocument>,key:string):unknown=>{
+    const node:unknown=doc.get(key,true);
+    if(isCollection(node))return node.toJSON();
+    if(isScalar(node))return node.value;
+    return node;
+};
+const isEmptyPropertyValue=(value:unknown):boolean=>value===undefined||value===null||value===''||(Array.isArray(value)&&value.length===0);
 export function propertyBindings(template:string):PropertyBinding[] {
     if(!template.trim()||!template.includes('{{local_'))return [];
     const tokens:string[]=[];
@@ -30,8 +37,8 @@ export function readSourceProperties(content:string,template:string):LocalProper
     const doc=parseDocument(match?.[1]||'');
     if(doc.errors.length)throw new Error('笔记属性 YAML 无效');
     for(const {key,field} of sourceBindings(template))if(field&&doc.has(key)) {
-        const value:unknown=doc.get(key);
-        if(value!==null)(result as Record<string,unknown>)[field]=value;
+        const value=readDocValue(doc,key);
+        if(!isEmptyPropertyValue(value))(result as Record<string,unknown>)[field]=value;
     }
     return result;
 }
@@ -46,6 +53,17 @@ export function withSourcePropertyTemplate(template:string):string {
         .map(field=>`${JSON.stringify(LOCAL_PROPERTY_NAMES[field])}: {{local_${field}}}`);
     return lines.length?template.replace(/\r?\n---[ \t]*(\r?\n)?$/,(_whole,tail:string)=>`\n${lines.join('\n')}\n---${tail||''}`):template;
 }
+export function withSourceNotePropertyTemplate(template:string):string {
+    if(!/^\uFEFF?---\r?\n[\s\S]*\r?\n---[ \t]*(?:\r?\n)?$/.test(template))throw new Error('笔记属性模板需使用完整 YAML 边界');
+    const bindings=propertyBindings(template);
+    const names=new Set(bindings.flatMap(binding=>binding.names));
+    const prepared=body(template).replace(token,'VALUE');
+    const doc=parseDocument(prepared);
+    if(doc.errors.length||!isMap(doc.contents)||doc.contents.flow)throw new Error('笔记属性模板需使用有效的分行 YAML');
+    if(names.has('local_source_note')||doc.has(LOCAL_PROPERTY_NAMES.source_note))return template;
+    const line=`${JSON.stringify(LOCAL_PROPERTY_NAMES.source_note)}: {{local_source_note}}`;
+    return template.replace(/\r?\n---[ \t]*(\r?\n)?$/,(_whole,tail:string)=>`\n${line}\n---${tail||''}`);
+}
 export function applySourceProperties(content:string,template:string,incoming:LocalProperties,previous:LocalProperties,replace=false):{content:string;preserved:LocalField[]} {
     const bindings=sourceBindings(template),legacy=readLocalProperties(content);
     const match=/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(content);
@@ -54,10 +72,10 @@ export function applySourceProperties(content:string,template:string,incoming:Lo
     const fields=new Map<string,unknown>(),preserved:LocalField[]=[];
     for(const {key,field} of bindings) {
         if(!field)continue;
-        const has=doc.has(key),raw:unknown=doc.get(key);
-        const current=(raw===null||raw===''||!has)&&legacy[field]!==undefined?legacy[field]:raw;
+        const has=doc.has(key),raw=has?readDocValue(doc,key):undefined;
+        const current=(isEmptyPropertyValue(raw)||!has)&&legacy[field]!==undefined?legacy[field]:raw;
         if(incoming[field]===undefined){if(has||current!==undefined)fields.set(key,current);continue;}
-        const empty=current===undefined||current===null||current==='';
+        const empty=isEmptyPropertyValue(current);
         const deleted=!has&&legacy[field]===undefined&&previous[field]!==undefined;
         const edited=(!empty||previous[field]!==undefined)&&JSON.stringify(current)!==JSON.stringify(previous[field])&&JSON.stringify(current)!==JSON.stringify(incoming[field]);
         if(!replace&&(deleted||edited)) {

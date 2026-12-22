@@ -2,8 +2,8 @@ const SHAREABLE_KEYS = [
     'subscriptionAccounts',
     'settingsSchemaVersion', 'syncInterval', 'syncOnStart', 'preventReimportAfterLocalRemoval',
     'localFilterOnlyStarred', 'localFilterIncludeTags', 'localFilterExcludeTags',
-    'targetFolder', 'commentFolder', 'sourcePropertiesTemplateInitialized', 'filenameTemplate', 'filenameDateFormat', 'template', 'frontmatterTemplate',
-    'dailyMergeFrontmatterTemplate', 'titleMode', 'customTitleTemplate',
+    'targetFolder', 'commentFolder', 'sourcePropertiesTemplateInitialized', 'sourceNotePropertyInitialized', 'filenameTemplate', 'filenameDateFormat', 'template', 'frontmatterTemplate',
+    'dailyMergeFrontmatterTemplate', 'titleMode', 'customTitleTemplate', 'stripDouyinTitleHashtags',
     'syncContentMode', 'syncContentOrder', 'imageMode', 'imageFolder', 'mergeMode',
 ];
 

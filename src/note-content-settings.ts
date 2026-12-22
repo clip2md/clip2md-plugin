@@ -376,7 +376,10 @@ export class NoteContentSettings {
     }
 
     private setTemplate(key: TemplateKey, value: string) {
-        if (key === 'frontmatterTemplate' && this.plugin.companion?.enabled()) this.plugin.settings.sourcePropertiesTemplateInitialized = true;
+        if (key === 'frontmatterTemplate' && this.plugin.companion?.enabled()) {
+            this.plugin.settings.sourcePropertiesTemplateInitialized = true;
+            this.plugin.settings.sourceNotePropertyInitialized = true;
+        }
         const editor = this.editors.get(key);
         if (editor) editor.value = value;
         this.onEditorChange(key);

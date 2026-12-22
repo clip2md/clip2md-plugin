@@ -98,4 +98,21 @@ describe('credential-owned local recovery executor',()=>{
         expect(f.calls.find(c=>c.route.endsWith('/state'))?.body).toMatchObject({status:'WAITING_AUTH',reason:'authorization_required'});
         expect(f.committed).toBe(false);f.dispatch.stop();
     });
+    it('forwards validated resolved_url on LocalRetryContext and drops invalid resolved_url',async()=>{
+        const f=fixture();
+        Object.assign(f.job,{source_url:'https://v.douyin.com/short/',resolved_url:'https://www.douyin.com/video/7123456789012345678'});
+        await f.tick();await f.flush();
+        expect(f.runtime.prepareLocalRetry).toHaveBeenCalledWith(expect.objectContaining({
+            sourceUrl:'https://v.douyin.com/short/',
+            resolvedUrl:'https://www.douyin.com/video/7123456789012345678',
+        }));
+        f.dispatch.stop();
+
+        const bad=fixture();
+        Object.assign(bad.job,{source_url:'https://v.douyin.com/short/',resolved_url:'https://user:pass@www.douyin.com/video/1'});
+        await bad.tick();await bad.flush();
+        expect(bad.runtime.prepareLocalRetry).toHaveBeenCalledOnce();
+        expect(bad.runtime.prepareLocalRetry.mock.calls[0][0]).not.toHaveProperty('resolvedUrl');
+        bad.dispatch.stop();
+    });
 });
