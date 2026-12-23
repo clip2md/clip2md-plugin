@@ -3,9 +3,48 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(process.argv[2] || process.cwd());
-const requiredFiles = ['main.js', 'manifest.json', 'styles.css', 'package.json', 'esbuild.config.mjs'];
-const sourceFiles = ['src/main.ts', 'src/settings.ts', 'src/sync.ts', 'src/sync.test.ts', 'src/config-backup.ts', 'src/config-backup.test.ts'];
-const forbidden = /from ['"]\.\/updater['"]|src\/updater\.ts|check-for-updates|checkForUpdates|triggerManualUpdateCheck|performUpdate|initAutoUpdate|startUpdateInterval|autoUpdateEnabled|updateChannel|lastUpdateCheckAt|ignoredUpdateVersion|latest\.json|\.update-backup|CLIP2MD_STATIC_BASE_URL|clip2mdIntegratedDesktop|sourceMappingURL=/i;
+const requiredFiles = ['main.js', 'manifest.json', 'styles.css', 'package.json', 'esbuild.config.mjs', 'README.md'];
+const sourceFiles = [
+  'src/main.ts',
+  'src/settings.ts',
+  'src/sync.ts',
+  'src/sync.test.ts',
+  'src/config-backup.ts',
+  'src/config-backup.test.ts',
+  'src/companion-protocol.ts',
+  'src/desktop-variables.ts',
+];
+const removedPaths = [
+  'src/website-stubs',
+  'src/client-info.ts',
+  'src/client-info.test.ts',
+  'src/client-update-state.ts',
+  'src/client-update-state-market.ts',
+  'src/updater.ts',
+  'src/website-update.ts',
+  'src/website-update.test.ts',
+  'src/website-integration.ts',
+  'src/update-gate.ts',
+  'src/companion-host.ts',
+  'src/companion-host.test.ts',
+  'src/desktop-settings-page.ts',
+  'src/plugin-dependency.ts',
+  'src/plugin-dependency.test.ts',
+  'src/local-recovery-dispatch.ts',
+  'src/local-recovery-dispatch.test.ts',
+  'src/local-retry-ui.ts',
+  'src/local-retry-ui.test.ts',
+  'src/local-retry-presentation.ts',
+  'src/local-retry-presentation.test.ts',
+  'src/favorite-import.ts',
+  'src/favorite-import.test.ts',
+  'src/local-ai-document.ts',
+  'src/local-ai-document.test.ts',
+  'src/source-properties-settings.test.ts',
+  'src/material-folder.test.ts',
+];
+const forbidden = /from ['"]\.\/updater['"]|src\/updater\.ts|check-for-updates|checkForUpdates|triggerManualUpdateCheck|performUpdate|initAutoUpdate|startUpdateInterval|autoUpdateEnabled|updateChannel|lastUpdateCheckAt|ignoredUpdateVersion|latest\.json|\.update-backup|CLIP2MD_STATIC_BASE_URL|clip2mdIntegratedDesktop|sourceMappingURL=|sync\/client-info|ClientInfoReporter|collectClientInfo|getClientInfo|client-info-v1|clip2md-client-info|DesktopClientSnapshot|clipmd-desktop-tools|CompanionHost|DesktopSettingsPage|LocalRecoveryDispatch|FavoriteLinkImporter|local-recovery|local-retries|favorites\/preflight|clipmd-desktop|clipmd-local-records|local-retry-failed|clip2md:companion-|plugin-dependency|website-stubs|desktop-local-ai-v1|clip2md-desktop:v1/i;
+const forbiddenReadme = /automatically (?:reports|updates) plugin\/Obsidian versions|自动更新插件与 Obsidian 版本|绑定后的基础运行信息会自动更新|clipmd-desktop-tools|Desktop Tools|本地剪藏扩展|whisper-cli|yt-dlp/i;
 
 function fail(message) {
   throw new Error(`官方市场构建校验失败：${message}`);
@@ -35,6 +74,9 @@ for (const file of sourceFiles) read(file);
 if (manifest.version !== packageJson.version) {
   fail(`manifest/package 版本不一致（${manifest.version} / ${packageJson.version}）`);
 }
+if (manifest.clip2mdChannel !== 'market') {
+  fail(`manifest.clip2mdChannel 必须为 market，实际为 ${manifest.clip2mdChannel}`);
+}
 if (manifest.id !== 'clipmd'
     || !/^[a-z-]+$/.test(manifest.id)
     || manifest.id.endsWith('plugin')
@@ -63,9 +105,12 @@ if (packageJson.scripts?.deploy) {
 if (packageJson.scripts?.verify !== 'npm run typecheck && npm test && npm run lint && npm run build && node scripts/verify-market-build.mjs && node scripts/smoke-market-bundle.mjs') {
   fail('package.json 缺少标准 verify 命令');
 }
-if (fs.existsSync(path.join(root, 'src/updater.ts'))) {
-  fail('市场源码仍包含 src/updater.ts');
+for (const removed of removedPaths) {
+  if (fs.existsSync(path.join(root, removed))) {
+    fail(`市场源码仍包含应移除的模块或目录：${removed}`);
+  }
 }
+
 const mainSource = read('src/main.ts');
 if (/\b(?:BUILD_CHANNEL|startIntegratedDesktop|integratedDesktop)\b|website-integration/.test(mainSource)) {
   fail('主插件入口仍包含网站版桌面运行时引用');
@@ -88,15 +133,23 @@ if (!/sanitizeConfigForBackup\(data\)/.test(mainSource)
     || /['"](?:apiKey|pendingAcks|cursor|taskFileMap)['"]/.test(backupSource)) {
   fail('配置备份未确认剔除 API Key');
 }
-if (!/CONFIG_BACKUP_DIR\s*=\s*[\"']\.clip2md-config-backup[\"']/.test(mainSource)
+if (!/CONFIG_BACKUP_DIR\s*=\s*["']\.clip2md-config-backup["']/.test(mainSource)
     || !/restoreConfigFromBackup|PersistentConfig/.test(mainSource)) {
   fail('配置备份/恢复逻辑不完整');
 }
 
-for (const file of [...sourceFiles, 'main.js']) {
-  if (forbidden.test(read(file))) {
-    fail(`${file} 包含更新器或 source map 标识`);
+const allTsFiles = fs.readdirSync(path.join(root, 'src'))
+  .filter(name => name.endsWith('.ts'))
+  .map(name => `src/${name}`);
+for (const file of [...new Set([...sourceFiles, ...allTsFiles]), 'main.js']) {
+  const match = read(file).match(forbidden);
+  if (match) {
+    fail(`${file} 包含禁止的更新器、客户端遥测、本地剪藏桥接或 source map 标识（${match[0]}）`);
   }
+}
+const readmeMatch = read('README.md').match(forbiddenReadme);
+if (readmeMatch) {
+  fail(`README.md 仍包含禁止的客户端自动遥测或桌面扩展描述（${readmeMatch[0]}）`);
 }
 
 const mainHash = crypto.createHash('sha256').update(read('main.js')).digest('hex');

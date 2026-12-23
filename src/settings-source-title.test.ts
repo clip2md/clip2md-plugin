@@ -17,7 +17,6 @@ import { NoteContentSettings, insertPropertyVariable } from './note-content-sett
 import { parse } from 'yaml';
 import { MarkdownRenderer, Platform } from 'obsidian';
 import { LOCAL_VARIABLES, LOCAL_VARIABLE_DESCRIPTIONS } from './desktop-variables';
-import { BUILD_CHANNEL } from './build-channel';
 
 vi.mock('obsidian', async importOriginal => {
     const original = await importOriginal<Record<string, unknown>>();
@@ -130,7 +129,7 @@ beforeEach(() => { document.body.replaceChildren(); });
 
 function settingsPage() {
     const settings: BijiSyncSettings = {
-        apiKey: 'api-key', installationId: 'test', settingsSchemaVersion: 3,
+        apiKey: 'api-key', installationId: 'test', settingsSchemaVersion: 4,
         syncInterval: 60, syncOnStart: false, preventReimportAfterLocalRemoval: false, targetFolder: 'Clip2MD',
         filenameTemplate: '{{created_date}}-{{title}}', filenameDateFormat: 'yyyy-MM-dd',
         template: '{{content}}', frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,
@@ -304,16 +303,6 @@ describe('unified note content settings', () => {
         expect(p.body.value).toBe('# {{title}}');
         expect(p.daily.value).toBe(DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE);
         p.view.dispose();
-    });
-    it.runIf(BUILD_CHANNEL !== 'website')('restores source property fields while the local extension is enabled and keeps the template editable',()=>{
-        const p=setup('# {{title}}');
-        Object.assign(p.plugin,{companion:{enabled:()=>true}});
-        click(p.properties.closest('.clip2md-content-editor')!,'恢复默认属性');
-        expect(p.properties.value).toContain('{{local_author}}');expect(p.properties.value).toContain('{{local_likes}}');
-        expect(p.properties.value).not.toContain('clip2md_');
-        const customized=p.properties.value.replace('"作者":','"我的作者名":');input(p.properties,customized);
-        expect(p.plugin.settings.frontmatterTemplate).toBe(customized);
-        expect(p.body.value).toBe('# {{title}}');p.view.dispose();
     });
     it('shows body YAML migration and focuses the relevant editor', () => {
         const p = setup('---\ntitle: duplicate\n---\n{{content}}');

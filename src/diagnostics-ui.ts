@@ -19,8 +19,6 @@ import {
   type LocalLogger,
 } from "./local-diagnostics";
 import { directories, record, replaceStaged } from "./persistent-config";
-import { localTimers } from "./local-timers";
-import type { CompanionState, DesktopFeedbackSnapshot } from "./companion-protocol";
 interface PendingReport {
   scope: string;
   ticket: number;
@@ -49,14 +47,10 @@ export interface FeedbackOptions {
   website: string;
   key?: () => string;
   enabled: () => Record<string, boolean>;
-  tools?: () => Record<string, string>;
   delegate?: () => boolean;
   installationId?: () => string;
-  companion?: () => CompanionState | null;
-  snapshot?: () => Promise<unknown>;
   summary?: () => Record<string, number>;
-  feedbackInfo?: () => Promise<DesktopFeedbackSnapshot>;
-  flushes?: () => Partial<Record<"clipmd" | "clipmd-desktop-tools", () => Promise<void>>>;
+  flushes?: () => Partial<Record<"clipmd", () => Promise<void>>>;
 }
 export class DiagnosticsUI {
   private sending = false;
@@ -73,17 +67,10 @@ export class DiagnosticsUI {
   }
   async report() {
     const o = this.options;
-    const companion = o.companion?.();
-    const flushStates: Partial<Record<"clipmd" | "clipmd-desktop-tools", FlushState>> = await boundedFlush({ ...o.flushes?.(), [o.logger.plugin]: () => o.logger.flush(), ...(companion?.flushLogs ? { "clipmd-desktop-tools": () => companion.flushLogs!() } : {}) });
-    const feedback = o.feedbackInfo ?? companion?.getFeedbackInfo;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let extra: DesktopFeedbackSnapshot | undefined;
-    try {
-      if (feedback) extra = await Promise.race([Promise.resolve().then(feedback).catch(() => undefined), new Promise<undefined>(resolve => { timer = localTimers.setTimeout(() => resolve(undefined), 2000); })]);
-    } finally { if (timer) localTimers.clearTimeout(timer); }
-    return diagnosticReport(o.app, o.logger, o.enabled(), o.tools?.(), Date.now(), {
-      installationId: o.installationId?.(), flushStates, snapshot: await o.snapshot?.(), authorization: extra?.authorization,
-      summary: { sync: o.summary?.(), local: extra?.summary },
+    const flushStates: Partial<Record<"clipmd", FlushState>> = await boundedFlush({ ...o.flushes?.(), [o.logger.plugin]: () => o.logger.flush() });
+    return diagnosticReport(o.app, o.logger, o.enabled(), Date.now(), {
+      installationId: o.installationId?.(), flushStates,
+      summary: { sync: o.summary?.() },
     });
   }
   async export(): Promise<void> {
@@ -185,7 +172,7 @@ export class DiagnosticsUI {
     let retryBtn: ButtonComponent | null = null;
 
     modal.contentEl.createEl("p", {
-      text: "主动提交时可附上最近 72 小时可用日志及环境信息。日志仅在提交时上传；绑定后的基础运行信息会自动更新。",
+      text: "主动提交时可附上最近 72 小时可用脱敏日志及环境信息（可先预览或关闭附件）。插件无任何后台客户端遥测或日志自动上传。",
     });
     new Setting(modal.contentEl).setName("问题描述").addTextArea((t) => {
       textArea = t;

@@ -21,7 +21,7 @@ const context: SubscriptionContext = { kind: 'work', account_id: 'account-a', su
     blogger_id: 'UC-test', nickname: '昵称', remark: '产品设计', work_id: 'abcdefghijk',
     first_discovered_at: '2026-10-14T01:00:00Z', published_kind: 'relative', published_text: '昨天' };
 function settings(overrides: Partial<BijiSyncSettings> = {}): BijiSyncSettings {
-    return { apiKey: 'test', installationId: 'test', settingsSchemaVersion: 3, syncInterval: 0, syncOnStart: false,
+    return { apiKey: 'test', installationId: 'test', settingsSchemaVersion: 4, syncInterval: 0, syncOnStart: false,
         preventReimportAfterLocalRemoval: false, targetFolder: 'Clip2MD', filenameTemplate: '{{title}}', filenameDateFormat: 'yyyy-MM-dd',
         template: '{{content}}', frontmatterTemplate: '---\ntitle: "{{title}}"\ntags: [用户标签]\n---', dailyMergeFrontmatterTemplate: '',
         syncContentMode: 'full', imageMode: 'local', imageFolder: '', mergeMode: 'daily',

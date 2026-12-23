@@ -55,7 +55,7 @@ describe('plugin state persistence', () => {
     it('keeps device progress and Key out of shared settings while persisting receipts', async () => {
         const plugin = Object.create(BijiSyncPlugin.prototype) as BijiSyncPlugin;
         const settings: BijiSyncSettings = {
-            apiKey: 'api-key', installationId: 'test', settingsSchemaVersion: 3,
+            apiKey: 'api-key', installationId: 'test', settingsSchemaVersion: 4,
             syncInterval: 60, syncOnStart: false, targetFolder: 'Original',
             filenameTemplate: '{{title}}', filenameDateFormat: 'yyyy-MM-dd',
             template: '{{content}}', frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,

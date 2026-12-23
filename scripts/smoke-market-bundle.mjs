@@ -30,7 +30,7 @@ async function loadWith(localState, rejectSubscriptionView = false, noCrypto = f
   const obsidian = {
     Plugin, PluginSettingTab, ItemView: class {}, Modal: class {}, Notice: class {},
     MarkdownView: class {}, TFile: class {}, TFolder: class {}, Setting: class {}, SettingPage: class {},
-    Platform: { isMobileApp: false, isDesktopApp: desktop }, addIcon() {},
+    Platform: { isMobileApp: !desktop, isDesktopApp: desktop }, addIcon() {},
     requestUrl() { throw new Error('startup attempted a network request'); },
   };
   const storage = new Map([['clip2md-device-state-v1', localState]]);
@@ -69,18 +69,18 @@ async function loadWith(localState, rejectSubscriptionView = false, noCrypto = f
   if (typeof PluginClass !== 'function') throw new Error('bundle has no plugin entry class');
   const plugin = new PluginClass(app, pluginManifest);
   await plugin.onload();
-  const requiredRegistrations = rejectSubscriptionView ? ['settings', 'sync-now']
-    : ['settings', 'sync-now', 'blogger-subscriptions', 'clip2md-blogger-subscriptions'];
+  const requiredRegistrations = rejectSubscriptionView
+    ? ['settings', 'sync-now', 'feedback', 'export-diagnostics', 'protocol:clipmd-settings']
+    : ['settings', 'sync-now', 'blogger-subscriptions', 'clip2md-blogger-subscriptions', 'feedback', 'export-diagnostics', 'protocol:clipmd-settings'];
   for (const required of requiredRegistrations) {
     if (!registrations.includes(required)) throw new Error(`startup missed ${required}`);
   }
   if (rejectSubscriptionView && !plugin.subscriptionError.includes('订阅面板初始化失败')) {
     throw new Error('startup did not isolate optional subscription registration');
   }
-  if (!desktop && (plugin.companion || plugin.recoveryDispatch || registrations.some(id => /desktop|local-retry/.test(id)))) {
-    throw new Error('mobile startup exposed desktop runtime or commands');
+  if (plugin.companion || plugin.recoveryDispatch || registrations.some(id => /desktop|local-retry|local-records/.test(id))) {
+    throw new Error('market bundle exposed local clipping runtime, protocol or commands');
   }
-  if (desktop && !registrations.includes('protocol:clipmd-desktop')) throw new Error('desktop entry missing');
   return { storage, plugin };
 }
 
@@ -90,22 +90,10 @@ const coreState = {
   pendingAcks: [], restoreMissingMappedTasksOnNextSync: false,
   unresolvedTaskIds: [], legacyKeyMigrated: false,
 };
-const desktopCheck = await loadWith(coreState, false, false, true);
-await loadWith(coreState);
-const desktopPlugin = desktopCheck.plugin;
-if (await desktopPlugin.ensureDesktopRuntime() !== false) {
-  throw new Error('missing desktop companion was accepted');
-}
-desktopPlugin.companion = { snapshot: () => ({}) };
-if (await desktopPlugin.ensureDesktopRuntime() !== false) {
-  throw new Error('incompatible desktop companion was accepted');
-}
-desktopPlugin.companion = { snapshot: () => ({ setEnabled() {} }) };
-if (await desktopPlugin.ensureDesktopRuntime() !== true) {
-  throw new Error('compatible desktop companion was rejected');
-}
-await loadWith(coreState, false, true);
-await loadWith(coreState, true);
+await loadWith(coreState, false, false, true);
+await loadWith(coreState, false, false, false);
+await loadWith(coreState, false, true, false);
+await loadWith(coreState, true, false, false);
 const original = { ...coreState, subscriptions: { version: 1, statuses: {}, excludedTaskIds: [], keptLocalTaskIds: [0] } };
 const recovered = await loadWith(original);
 const backup = recovered.storage.get('clip2md-device-state-recovery-v1');

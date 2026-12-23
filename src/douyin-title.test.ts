@@ -236,15 +236,4 @@ describe('douyin title hashtag extraction and YAML integration', () => {
         expect(onKey).not.toBe(offKey);
     });
 
-    it('renders {{local_source_note}} via renderLocalSourceNote in body templates and preserves resolved_url on tasks', () => {
-        const service = new SyncService(makeSettings({
-            template: '{{content}}\n\n资料页：{{local_source_note}}',
-        }));
-        const task = makeTask({
-            resolved_url: 'https://www.douyin.com/video/7123456789012345678',
-            local_values: { local_source_note: 'Clip2MD/_local/88/本地资料.md' },
-        });
-        const rendered = service.previewTask(task);
-        expect(rendered).toContain('<!-- clip2md-local-variable:v1:88:local_source_note:0 -->[[Clip2MD/_local/88/本地资料|本地资料]]<!-- /clip2md-local-variable:88:local_source_note:0 -->');
-    });
 });

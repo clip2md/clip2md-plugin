@@ -6,7 +6,6 @@ import { NoteContentSettings, type NoteContentViewState } from './note-content-s
 import { validateCustomTitle, type TitleMode } from './note-title';
 import { installButtonClickGuard } from './button-guard';
 import type { ArchiveConfig } from './subscriptions';
-import { DesktopSettingsPage } from './desktop-settings-page';
 import { SubscriptionSettingsPage } from './subscription-settings-page';
 import { CLIP2MD_USAGE_DOC_URL } from './config';
 
@@ -282,12 +281,7 @@ export class BijiSyncSettingTab extends PluginSettingTab {
             type: 'page', name: '博主订阅', desc: '订阅概况、同步范围、归档目录和日报',
             status: () => this.plugin.subscriptionError ? 'warning' : null,
             page: () => new SubscriptionSettingsPage(this.plugin),
-        }, ...(Platform.isDesktopApp ? [{
-            type: 'page' as const,
-            name: '本地剪藏扩展',
-            desc: '平台登录、素材能力、工具准备和本地重试',
-            page: () => new DesktopSettingsPage(this.plugin),
-        }] : [])];
+        }];
     }
 
     refresh(): void {
@@ -1156,7 +1150,6 @@ export class BijiSyncSettingTab extends PluginSettingTab {
             this.insertFolderReminder();
         }
     }
-
 }
 
 export class FolderPickerModal extends Modal {

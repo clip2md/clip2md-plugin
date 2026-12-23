@@ -8,7 +8,7 @@ import { localTimers } from "./local-timers";
 export const LOG_LIMIT = 10 * 1024 * 1024;
 const BUFFER_LIMIT = 1024 * 1024;
 const FIELDS = new Set("status platform feature taskId count attempt durationMs httpStatus code source protocol available stage reason".split(" "));
-export type PluginId = "clipmd" | "clipmd-desktop-tools";
+export type PluginId = "clipmd";
 export interface ErrorDetail { name: string; message: string; stack?: string; code?: string; cause?: ErrorDetail; }
 export interface LogEntry {
   time: string; level: "info" | "warn" | "error"; plugin: PluginId; version: string;
@@ -28,7 +28,7 @@ export function redact(text: string, limit = 2048): string {
     .replace(/clip2md_[A-Za-z0-9_-]+/gi, "[credential]")
     .replace(/\b(?:token|password|secret|api[_-]?key|session[_-]?id)\s*[=:]\s*["']?[^\s,;"'}]+/gi, "[credential]")
     .replace(/(?:https?|file|app):\/\/[^\s)]+/gi, value => {
-      const frame = value.match(/(?:plugins\/)(clipmd(?:-desktop-tools)?)\/main\.js(:\d+:\d+)$/);
+      const frame = value.match(/(?:plugins\/)(clipmd)\/main\.js(:\d+:\d+)$/);
       return frame ? `${frame[1]}/main.js${frame[2]}` : "[url]";
     })
     .replace(/(?:[A-Za-z]:[\\/]|\/(?:Users|home|private|tmp|var|Volumes)\/)[^\r\n)]+/g, "[path]")
@@ -36,7 +36,7 @@ export function redact(text: string, limit = 2048): string {
     .replace(
       /(?<![^\s"'()<>:=\\/（）【】，。；：])(?:[^\s"'()<>:=\\/（）【】，。；：]+[\\/])+[^\s"'()<>,;（）【】，。；：]*/g,
       value =>
-        /^clipmd(?:-desktop-tools)?\/main\.js:\d+:\d+$/.test(value) ||
+        /^clipmd\/main\.js:\d+:\d+$/.test(value) ||
         /^(?:text\/(?:html|plain|xml|css|javascript|csv|event-stream)|application\/(?:json|octet-stream|xml|xhtml\+xml|javascript|pdf|problem\+json|x-www-form-urlencoded)|(?:video|audio)\/(?:mp4|webm|mpeg|ogg|aac|wav|flac|x-flv|mp2t)|image\/(?:png|jpeg|jpg|webp|gif|svg\+xml|avif|bmp|x-icon))$/i.test(value)
           ? value
           : "[path]",
@@ -73,7 +73,7 @@ export function readLog(text: string): LogFile {
   if (!record(value) || value.schema !== 1 || !Array.isArray(value.entries)) throw new Error("Invalid log format");
   const entries: LogEntry[] = [];
   for (const entry of value.entries) {
-    if (!record(entry) || !["clipmd", "clipmd-desktop-tools"].includes(String(entry.plugin)) || !["info", "warn", "error"].includes(String(entry.level))
+    if (!record(entry) || !["clipmd"].includes(String(entry.plugin)) || !["info", "warn", "error"].includes(String(entry.level))
       || typeof entry.time !== "string" || !Number.isFinite(Date.parse(entry.time)) || typeof entry.event !== "string" || !/^[a-z0-9_.-]{1,80}$/.test(entry.event)
       || typeof entry.version !== "string" || !/^\d+\.\d+\.\d+$/.test(entry.version) || !["market", "website"].includes(String(entry.channel))
       || typeof entry.operation !== "string" || !/^[a-f0-9-]{36}$/.test(entry.operation) || !record(entry.fields)) continue;

@@ -8,7 +8,7 @@ function testPlugin(tasks: SyncTask[], renderToVault: ReturnType<typeof vi.fn>) 
     const notice = { setMessage: vi.fn(), hide: vi.fn() };
     const enqueue = vi.fn(async () => undefined);
     plugin.settings = {
-        apiKey: 'api-key', installationId: 'test', settingsSchemaVersion: 3,
+        apiKey: 'api-key', installationId: 'test', settingsSchemaVersion: 4,
         syncInterval: 60, syncOnStart: false, preventReimportAfterLocalRemoval: false, targetFolder: 'Clippings',
         filenameTemplate: '{{title}}', filenameDateFormat: 'yyyy-MM-dd',
         template: '{{content}}', frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,

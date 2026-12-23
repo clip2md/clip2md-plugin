@@ -7,16 +7,8 @@ import { DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE, DEFAULT_FRONTMATTER_TEMPLATE,
 import { buildSyncAck } from './sync-ack';
 import { verifySavedSyncProof } from './saved-sync-proof';
 import { applySourceProperties } from './property-template';
-import type { CommentSource } from './comment-source';
 
 const requestUrlMock = vi.hoisted(() => vi.fn());
-const buildChannel = vi.hoisted(() => ({ website: false }));
-
-vi.mock('./build-channel', () => ({
-    get BUILD_CHANNEL() {
-        return buildChannel.website ? 'website' : 'market';
-    },
-}));
 vi.mock('obsidian', () => {
     class Stub {}
     return {
@@ -37,7 +29,7 @@ vi.mock('obsidian', () => {
 const makeSettings = (overrides: Partial<BijiSyncSettings> = {}): BijiSyncSettings => ({
     apiKey: 'clip2md_test',
     installationId: 'test',
-    settingsSchemaVersion: 3,
+    settingsSchemaVersion: 4,
     syncInterval: 60,
     syncOnStart: true,
     preventReimportAfterLocalRemoval: false,
@@ -157,14 +149,7 @@ class FakeVault {
 }
 
 describe('SyncService', () => {
-    it('resolves local comments with the same directory variables as cloud comments',()=>{
-        const service=new SyncService(makeSettings({commentFolder:'评论/{{created_date}}/{{source_title}}'}));
-        expect(service.folderForLocalComments(makeTask({source_title:'来源标题'}),'移动目录/正文.md')).toBe('评论/2026-08-08/来源标题');
-        service.updateSettings(makeSettings({commentFolder:''}));
-        expect(service.folderForLocalComments(makeTask(),'移动目录/正文.md')).toBe('移动目录');
-    });
     beforeEach(() => {
-    buildChannel.website = false;
         vi.restoreAllMocks();
         requestUrlMock.mockReset();
         vi.stubGlobal('crypto', webcrypto);
@@ -173,40 +158,29 @@ describe('SyncService', () => {
     const scopedTask = (mode: 'full' | 'note' | 'source', overrides: Partial<SyncTask> = {}): SyncTask => makeTask({
         ack_token: 'v2-token', ack_scope: { version: 2, content_mode: mode, required_assets: [] }, ...overrides,
     });
-    it.each(['note-first', 'source-first'] as const)('renders %s consistently in cloud, desktop and daily blocks', async order => {
-        for (const desktop of [false, true]) {
-            buildChannel.website = desktop;
-            const settings = makeSettings({ syncContentOrder: order, imageMode: 'disabled', mergeMode: 'daily' });
-            const service = new SyncService(settings);
-            const task = makeTask({ note_markdown_content: 'unique-ai-body', source_markdown_content: 'unique-source-body',
-                ...(desktop ? { ai_title: 'Test Title', desktop_input: { id: 'd'.repeat(64), sha256: 'a'.repeat(64), source_version: 1, update_policy: 'ai-only' as const } } : {}) });
-            const preview = service.previewTask(task);
-            const first = order === 'note-first' ? 'unique-ai-body' : 'unique-source-body';
-            const second = order === 'note-first' ? 'unique-source-body' : 'unique-ai-body';
-            expect(preview.indexOf(first)).toBeLessThan(preview.indexOf(second));
-            expect(preview).toContain(order === 'note-first' ? '# 原文' : '# 智能笔记');
-            const vault = new FakeVault();
-            const saved = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
-            expect(saved.filepath).not.toBeNull();
-            const body = String(vault.content(saved.filepath!));
-            expect(body.indexOf(first)).toBeLessThan(body.indexOf(second));
-            if (desktop) {
-                expect(body).toMatch(/clip2md-ai:v1:101:0:[a-f0-9]{64}/);
-                expect(body).toMatch(/clip2md-source:v1:101:0:[a-f0-9]{64}/);
-            }
-            const original = body;
-            service.updateSettings({ ...settings, syncContentOrder: order === 'note-first' ? 'source-first' : 'note-first' });
-            // A new daily block follows the new order, without reordering the old one.
-            const next = await service.renderToVault(vault as never, makeTask({ id: 102, note_markdown_content: 'second-ai', source_markdown_content: 'second-source' }), 'Clippings', '{{content}}');
-            const updated = String(vault.content(next.filepath!));
-            if (desktop) expect(vault.content(saved.filepath!)).toBe(original);
-            else {
-                const priorBlock = original.match(/<!-- clip2md-task-start:101 -->[\s\S]*?<!-- clip2md-task-end:101 -->/);
-                expect(priorBlock).not.toBeNull();
-                expect(updated).toContain(priorBlock![0]);
-            }
-            expect(updated.indexOf(order === 'note-first' ? 'second-source' : 'second-ai')).toBeLessThan(updated.indexOf(order === 'note-first' ? 'second-ai' : 'second-source'));
-        }
+    it.each(['note-first', 'source-first'] as const)('renders %s consistently in cloud and daily blocks', async order => {
+        const settings = makeSettings({ syncContentOrder: order, imageMode: 'disabled', mergeMode: 'daily' });
+        const service = new SyncService(settings);
+        const task = makeTask({ note_markdown_content: 'unique-ai-body', source_markdown_content: 'unique-source-body' });
+        const preview = service.previewTask(task);
+        const first = order === 'note-first' ? 'unique-ai-body' : 'unique-source-body';
+        const second = order === 'note-first' ? 'unique-source-body' : 'unique-ai-body';
+        expect(preview.indexOf(first)).toBeLessThan(preview.indexOf(second));
+        expect(preview).toContain(order === 'note-first' ? '# 原文' : '# 智能笔记');
+        const vault = new FakeVault();
+        const saved = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        expect(saved.filepath).not.toBeNull();
+        const body = String(vault.content(saved.filepath!));
+        expect(body.indexOf(first)).toBeLessThan(body.indexOf(second));
+        const original = body;
+        service.updateSettings({ ...settings, syncContentOrder: order === 'note-first' ? 'source-first' : 'note-first' });
+        // A new daily block follows the new order, without reordering the old one.
+        const next = await service.renderToVault(vault as never, makeTask({ id: 102, note_markdown_content: 'second-ai', source_markdown_content: 'second-source' }), 'Clippings', '{{content}}');
+        const updated = String(vault.content(next.filepath!));
+        const priorBlock = original.match(/<!-- clip2md-task-start:101 -->[\s\S]*?<!-- clip2md-task-end:101 -->/);
+        expect(priorBlock).not.toBeNull();
+        expect(updated).toContain(priorBlock![0]);
+        expect(updated.indexOf(order === 'note-first' ? 'second-source' : 'second-ai')).toBeLessThan(updated.indexOf(order === 'note-first' ? 'second-ai' : 'second-source'));
     });
     it('preserves explicit templates and omits empty sections regardless of order', () => {
         const service = new SyncService(makeSettings({ syncContentOrder: 'source-first' }));
@@ -776,117 +750,6 @@ describe('SyncService', () => {
         expect(fallback.filepath).toContain('AI 标题.md');
     });
 
-    it('embeds cover, audio/video and gallery as native Obsidian media', () => {
-        const service = new SyncService(makeSettings());
-        const content = service.previewTask(makeTask());
-        expect(content).not.toContain('undefined');
-        const render = service['renderBodyTemplate'].bind(service);
-        const task = makeTask({ local_values: {
-            local_cover: '素材/封面.png', local_media: ['素材/视频.mp4', '素材/音频.m4a'],
-            local_gallery: ['素材/封面.png', '素材/原图.webp', '素材/封面.png'],
-        } });
-        const body = decodeURI(render('{{local_cover}}\n{{local_media}}\n{{local_gallery}}', task));
-        expect(body).toContain('![](</素材/封面.png>)');
-        expect(body).toContain('![[素材/视频.mp4]]\n\n![[素材/音频.m4a]]');
-        expect(body).toContain('![](</素材/封面.png>)\n\n![](</素材/原图.webp>)');
-        expect(body).not.toContain('[本地素材]');
-        expect(render('{{local_cover}}\n{{local_media}}\n{{local_gallery}}', makeTask())).not.toContain('{{');
-    });
-
-    it('keeps local runtime fields and markers in website builds', async () => {
-        buildChannel.website = true;
-        const settings = makeSettings({
-            imageMode: 'disabled',
-            template: '{{content}}\n{{local_author}}\n{{local_media}}\n{{local_transcript}}',
-            frontmatterTemplate: '---\ntitle: "{{title}}"\nauthor: {{local_author}}\nlikes: {{local_likes}}\n---',
-        });
-        const vault = new FakeVault();
-        const task = makeTask({
-            ai_title: 'Test Title',
-            desktop_input: {
-                id: 'd'.repeat(64),
-                sha256: 'a'.repeat(64),
-                source_version: 1,
-                update_policy: 'ai-only',
-            },
-            local_values: { local_author: '旧作者', local_likes: 9, local_media: ['旧素材.mp4'] },
-        });
-        const service = new SyncService(settings);
-        const rendered = service.previewTask(task);
-        expect(rendered).toContain('旧作者');
-        expect(rendered).toContain('旧素材');
-        expect(rendered).not.toMatch(/\{\{local_|\{\{desktop_/);
-
-        const result = await service.renderToVault(
-            vault as never,
-            task,
-            'Clippings',
-            settings.template,
-        );
-        const content = String(vault.content(result.filepath!));
-        expect(content).toContain('title: "Test Title"');
-        expect(content).toContain('author: 旧作者');
-        expect(content).toContain('likes: 9');
-        expect(content).toContain('旧作者');
-        expect(content).toContain('旧素材');
-        expect(content).toContain('clip2md-desktop:v1');
-    });
-
-    it('keeps cloud and local comment properties in website builds', async () => {
-        buildChannel.website = true;
-        const commentSource: CommentSource = {
-            platform: 'youtube',
-            title: '示例作品',
-            author: '示例作者',
-            url: 'https://example.com/work',
-            work_id: 'work-1',
-            collected_at: '2026-10-27T08:00:00Z',
-            main_task_id: 12,
-            main_task_title: '主笔记',
-            work_record_id: 34,
-            header_markdown: '',
-        };
-        const vault = new FakeVault();
-        const service = new SyncService(makeSettings({ mergeMode: 'none' }));
-        await vault.create(
-            'Clippings/主笔记.md',
-            '---\ntitle: 主笔记\n---\n\n<!-- biji-task-id:12 -->\n',
-        );
-        service.loadTaskFileMap({ 12: 'Clippings/主笔记.md' });
-        const comment = makeTask({
-            id: 13,
-            title: '评论',
-            content_source: 'comment_supplement',
-            note_markdown_content: null,
-            source_markdown_content: '## 评论原文\n\n> 示例评论',
-            comment_source: commentSource,
-            comment_local_link: '[[主笔记]]',
-        });
-        const result = await service.renderToVault(
-            vault as never,
-            comment,
-            'Clippings',
-            '{{content}}',
-        );
-        const content = String(vault.content(result.filepath!));
-        const yaml = parse(/^---\n([\s\S]*?)\n---/.exec(content)![1]) as Record<string, unknown>;
-        expect(yaml['原帖标题']).toBe(commentSource.title);
-        expect(yaml['原帖作者']).toBe(commentSource.author);
-        expect(yaml['主笔记']).toBe('[[Clippings/主笔记]]');
-        expect(content).toContain('> 示例评论');
-    });
-
-    it('keeps downloaded media embeds when a later sync has no desktop values', async () => {
-        const service = new SyncService(makeSettings({ imageMode: 'disabled', template: '{{content}}\n\n{{local_media}}' }));
-        const vault = new FakeVault();
-        const original = makeTask({ local_values: { local_media: ['素材/音频.wav'] } });
-        const first = await service.renderToVault(vault as never, original, 'Clippings', '{{content}}\n\n{{local_media}}');
-        expect(decodeURI(String(vault.content(first.filepath!)))).toContain('\n\n![[素材/音频.wav]]\n\n');
-        const next = await service.renderToVault(vault as never, { ...original, local_values: undefined, note_markdown_content: '新智能笔记' }, 'Clippings', '{{content}}\n\n{{local_media}}');
-        expect(String(vault.content(next.filepath!))).toContain('新智能笔记');
-        expect(decodeURI(String(vault.content(next.filepath!)))).toContain('![[素材/音频.wav]]');
-    });
-
     it('keeps template variable meanings separate from the account display choice', () => {
         const service = new SyncService(makeSettings());
         const task = makeTask({ title: 'AI 标题', source_title: '原始标题', display_title: 'AI 标题' });
@@ -1156,23 +1019,8 @@ describe('SyncService', () => {
         });
         expect(requestUrlMock).toHaveBeenCalledWith(expect.objectContaining({
             url: 'https://api.clip2md.cn/api/v1/sync/tasks?limit=100&sync_content_mode=full&sync_image_mode=local&cursor=cursor-1',
-            headers: { 'X-API-Key': 'clip2md_test', Accept: 'application/json, application/vnd.clip2md.desktop-local-ai-v1+json' },
+            headers: { 'X-API-Key': 'clip2md_test', Accept: 'application/json' },
             throw: false,
-        }));
-    });
-
-    it('uses the desktop-aware JSON API in website builds', async () => {
-        buildChannel.website = true;
-        const service = new SyncService(makeSettings());
-        requestUrlMock.mockResolvedValue({
-            status: 200,
-            headers: {},
-            arrayBuffer: new ArrayBuffer(0),
-            json: { items: [], total: 0, next_cursor: null, has_more: false },
-        });
-        await service.fetchNextPage(null);
-        expect(requestUrlMock).toHaveBeenCalledWith(expect.objectContaining({
-            headers: { 'X-API-Key': 'clip2md_test', Accept: 'application/json, application/vnd.clip2md.desktop-local-ai-v1+json' },
         }));
     });
 

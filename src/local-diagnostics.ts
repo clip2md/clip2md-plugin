@@ -7,21 +7,8 @@ import { bytes, LocalLogger, readLog, type LogEntry, type PluginId } from "./dia
 export { LocalLogger, readLog, safeFields, LOG_LIMIT, errorDetail, redact } from "./diagnostic-log";
 export type { LogEntry, ErrorDetail } from "./diagnostic-log";
 declare const process: { arch: string };
-const IDS: PluginId[] = ["clipmd", "clipmd-desktop-tools"];
+const IDS: PluginId[] = ["clipmd"];
 export const REPORT_LIMIT = 20 * 1024 * 1024;
-
-const TOOL_VERSION_BANNERS: Record<string, RegExp> = {
-  ffmpeg: /^ffmpeg version[ \t]+((?:[nv]?\d|n-\d|git-)\S*)/i,
-  ytdlp: /^(\d{4}\.\d{2}\.\d{2}\S*)/,
-  whisper: /^whisper\.cpp version:[ \t]+(v?\d\S*)/i,
-};
-export function sanitizeToolVersions(tools: Record<string, string> = {}): Record<string, string> {
-  return Object.fromEntries(Object.entries(tools).flatMap(([key, version]) => {
-    if (!["ffmpeg", "ytdlp", "whisper", "ffmpegCapabilities", "ytdlpCapabilities"].includes(key) || typeof version !== "string") return [];
-    const token = TOOL_VERSION_BANNERS[key]?.exec(version)?.[1] ?? version;
-    return /^[A-Za-z0-9_.:+-]{1,80}$/.test(token) ? [[key, token]] : [];
-  }));
-}
 
 export function environment() {
   return { obsidian: apiVersion, os: Platform.isIosApp ? "ios" : Platform.isAndroidApp ? "android" : Platform.isMacOS ? "macos" : Platform.isWin ? "windows" : Platform.isLinux ? "linux" : "unknown",
@@ -44,7 +31,6 @@ export type FlushState = "success" | "error" | "timeout" | "unavailable";
 export interface ReportExtras {
   installationId?: string;
   flushStates?: Partial<Record<PluginId, FlushState>>;
-  snapshot?: unknown;
   authorization?: unknown;
   summary?: unknown;
 }
@@ -63,7 +49,7 @@ export async function boundedFlush(flushes: Partial<Record<PluginId, () => Promi
   }));
   return states;
 }
-export async function diagnosticReport(app: App, logger: LocalLogger, enabled: Record<string, boolean>, tools: Record<string, string> = {}, now = Date.now(), extras: ReportExtras = {}) {
+export async function diagnosticReport(app: App, logger: LocalLogger, enabled: Record<string, boolean>, now = Date.now(), extras: ReportExtras = {}) {
   const flushStates = extras.flushStates ?? await boundedFlush({ [logger.plugin]: () => logger.flush() });
   const start = now - 72 * 3600000;
   const logs = [];
@@ -82,8 +68,8 @@ export async function diagnosticReport(app: App, logger: LocalLogger, enabled: R
       flushState: flushStates[plugin] ?? "unavailable", entries });
   }
   const report = { schema: 1, diagnosticsVersion: 2, generatedAt: new Date(now).toISOString(), requestedStart: new Date(start).toISOString(), requestedEnd: new Date(now).toISOString(),
-    installationId: extras.installationId, environment: { ...environment(), tools: sanitizeToolVersions(tools) },
-    snapshot: extras.snapshot, authorization: extras.authorization, summary: extras.summary, logs,
+    installationId: extras.installationId, environment: environment(),
+    authorization: extras.authorization, summary: extras.summary, logs,
     discarded: { info: 0, warn: 0, error: 0 }, protectedErrors: 0 };
   trimReport(report);
   for (const source of report.logs) {

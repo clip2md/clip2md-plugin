@@ -112,11 +112,11 @@ describe("retained preferences outside removable plugin folders", () => {
       config.save({ targetFolder: "b" }),
     ]);
     expect(JSON.parse(await io.read(config.path)).revision).toBe(2);
-    io.files.set(".custom/clip2md/settings/clipmd-desktop-tools.json", "other");
+    io.files.set(".custom/clip2md/settings/other-retained.json", "other");
     await config.clear();
     expect(await io.exists(config.path)).toBe(false);
     expect(
-      await io.read(".custom/clip2md/settings/clipmd-desktop-tools.json"),
+      await io.read(".custom/clip2md/settings/other-retained.json"),
     ).toBe("other");
   });
 });
@@ -149,7 +149,7 @@ describe("local diagnostics", () => {
       taskId: 1,
     });
   });
-  it("collects exactly the 72-hour window from both plugins and declares missing/truncated coverage", async () => {
+  it("collects exactly the 72-hour window and declares truncated coverage", async () => {
     const io = new MemoryIO(),
       a = app(io),
       logger = new LocalLogger(a, "clipmd", "1.0.22");
@@ -164,10 +164,10 @@ describe("local diagnostics", () => {
     }));
     file.discardedAt = new Date(start).toISOString();
     await io.write(logger.path, JSON.stringify(file));
-    const report = await diagnosticReport(a, logger, { clipmd: true }, {}, now);
+    const report = await diagnosticReport(a, logger, { clipmd: true }, now);
+    expect(report.logs).toHaveLength(1);
     expect(report.logs[0].entries).toHaveLength(2);
     expect(report.logs[0].state).toBe("truncated");
-    expect(report.logs[1].state).toBe("missing");
     // Export reads allowlisted fields again, even if a local log was externally modified.
     const raw = JSON.parse(await io.read(logger.path));
     raw.entries[0].fields = {

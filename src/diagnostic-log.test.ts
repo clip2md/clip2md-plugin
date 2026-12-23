@@ -76,11 +76,12 @@ describe('bounded detailed diagnostics', () => {
     expect(readLog(files.get(logger.path)!).entries.map(entry => entry.event)).toEqual(['sync.finished']);
     logger.stop();
   });
-  it('bounds cross-plugin flush to two seconds and distinguishes failure and missing capability', async () => {
+  it('bounds plugin flush to two seconds and distinguishes failure, timeout and missing capability', async () => {
     vi.useFakeTimers();
-    const result = boundedFlush({ clipmd: async () => { throw new Error('disk'); }, 'clipmd-desktop-tools': () => new Promise(() => {}) });
+    expect(await boundedFlush({ clipmd: async () => { throw new Error('disk'); } })).toEqual({ clipmd: 'error' });
+    const timedOut = boundedFlush({ clipmd: () => new Promise(() => {}) });
     await vi.advanceTimersByTimeAsync(2000);
-    expect(await result).toEqual({ clipmd: 'error', 'clipmd-desktop-tools': 'timeout' });
+    expect(await timedOut).toEqual({ clipmd: 'timeout' });
     expect((await boundedFlush({})).clipmd).toBe('unavailable');
   });
   it('protects the latest 200 available errors while enforcing the byte limit', async () => {

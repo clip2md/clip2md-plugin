@@ -6,7 +6,7 @@ import { DEFAULT_FRONTMATTER_TEMPLATE, type BijiSyncSettings } from './settings'
 function fixture() {
     const plugin = Object.create(BijiSyncPlugin.prototype) as BijiSyncPlugin;
     const settings: BijiSyncSettings = {
-        apiKey: 'old-key', installationId: 'laptop', settingsSchemaVersion: 3,
+        apiKey: 'old-key', installationId: 'laptop', settingsSchemaVersion: 4,
         syncInterval: 0, syncOnStart: false, preventReimportAfterLocalRemoval: false,
         targetFolder: 'Clip2MD', filenameTemplate: '{{title}}', filenameDateFormat: 'yyyy-MM-dd',
         template: '{{content}}', frontmatterTemplate: DEFAULT_FRONTMATTER_TEMPLATE,

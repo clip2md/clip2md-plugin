@@ -1,6 +1,5 @@
 import { LOCAL_FIELDS } from './companion-protocol';
-import { slot, identifyLocalAI, updateLocalAI, localSourceChanged, LocalAIConflict } from './local-ai-document';
-import { desktopTokens, LOCAL_VARIABLES, renderLocalToken, renderLocalMedia, renderLocalSourceNote, renderLocalTranscript, preserveLocalTemplateValues } from './desktop-variables';
+import { desktopTokens, preserveLocalTemplateValues } from './desktop-variables';
 import { parseDocument, isMap, isScalar } from 'yaml';
 import { preserveLocalProperties, projectLocalProperties } from './local-properties';
 import { commentLocalLink, commentProperties, isCommentSource, savedCommentProperties, withCommentProperties, type CommentSource } from './comment-source';
@@ -62,7 +61,6 @@ export interface SyncTask {
     snippet_mode?: string | null;
     highlights?: SyncHighlight[] | null;
     ai_title?: string | null;
-    desktop_input?: {id: string; sha256: string; source_version: number; update_policy: "ai-only"} | null;
     local_values?: Record<string,string|number|string[]>;
     subscription_context?: SubscriptionContext | null;
     comment_source?: CommentSource | null;
@@ -121,7 +119,6 @@ export interface LocalEditConflict {
 }
 
 export interface SyncResult {
-    desktopConflict?: boolean;
     subscriptionConflict?: boolean;
     localEditConflict?: boolean;
     keptLocalModification?: boolean;
@@ -527,7 +524,6 @@ function isSyncTask(value: unknown): value is SyncTask {
     return numberFields.every(field => typeof value[field] === 'number')
         && stringFields.every(field => typeof value[field] === 'string')
         && nullableStringFields.every(field => isNullableString(value[field]))
-        && (value.desktop_input == null || (isRecord(value.desktop_input) && typeof value.desktop_input.id === 'string' && /^[a-f0-9]{64}$/.test(String(value.desktop_input.sha256)) && value.desktop_input.update_policy === 'ai-only' && Number.isSafeInteger(value.desktop_input.source_version)))
         && (value.ai_title === undefined || isNullableString(value.ai_title))
         && (value.display_title === undefined || isNullableString(value.display_title))
         && (value.resolved_url === undefined || isNullableString(value.resolved_url))
@@ -840,24 +836,6 @@ export class SyncService {
     private keptLocalConflictVersions: Record<number, string> = {};
     private localEditConflicts = new Map<number, LocalEditConflict>();
     private noteReplacement = new Map<number, { before: string; proposed?: string; proposedHash?: string }>();
-    private desktopCatchupDone = false;
-    async refreshLocalRetryTasks(): Promise<void> {
-        if(this.desktopCatchupDone || !this.settings.apiKey)return;
-        let before:number|null=null;
-        do {
-            const response=await requestUrl({url:`${CLIP2MD_API_BASE_URL}/tasks/local-retries/results${before?`?before_id=${before}`:""}`,headers:{"X-API-Key":this.settings.apiKey},throw:false});
-            if(response.status!==200)return;
-            const data:unknown=response.json;
-            if(!isRecord(data)||!Array.isArray(data.ids)||!data.ids.every(id=>Number.isSafeInteger(id)&&Number(id)>0))return;
-            for(const id of data.ids as number[])this.markPending(id);
-            before=typeof data.next==="number"&&data.next>0&&data.next!==before?data.next:null;
-        }while(before);
-        this.desktopCatchupDone=true;
-    }
-    private desktopMigrations = new Map<number, {before: string; rendered: string; path: string}>();
-    private authorizedDesktopMigrations = new Map<number,string>();
-    desktopMigration(id: number) { return this.desktopMigrations.get(id); }
-    authorizeDesktopMigration(id: number, before: string) { this.authorizedDesktopMigrations.set(id,before); }
     private subscriptionReplacement = new Map<number, string>();
 
     authorizeSubscriptionReplacement(taskId: number, content: string) { this.subscriptionReplacement.set(taskId, content); }
@@ -945,7 +923,6 @@ export class SyncService {
     updateSettings(settings: BijiSyncSettings) {
         if (this.lastApiKey !== settings.apiKey) {
             this.lastApiKey = settings.apiKey;
-            this.desktopCatchupDone = false;
             this.keptLocalConflictVersions = {};
             this.localEditConflicts.clear();
             this.noteReplacement.clear();
@@ -963,10 +940,6 @@ export class SyncService {
     }
 
     folderForTask(task: SyncTask): string { return this.resolveFolderPath(task, this.settings.targetFolder); }
-    folderForLocalComments(task:SyncTask,mainNotePath:string):string {
-        if(!this.settings.commentFolder?.trim())return mainNotePath.split('/').slice(0,-1).join('/');
-        return this.resolveFolderPath({...task,content_source:'comment_supplement',comment_source:undefined},this.settings.targetFolder);
-    }
 
     setCursor(cursor: string | null) {
         this.cursor = cursor;
@@ -1069,7 +1042,7 @@ export class SyncService {
                     const response = await requestUrl({
                         url: `${CLIP2MD_API_BASE_URL}/sync/tasks/${taskId}?sync_content_mode=${this.settings.syncContentMode}&sync_image_mode=${this.settings.imageMode}`,
                         method: 'GET',
-                        headers: { 'X-API-Key': this.settings.apiKey, Accept: 'application/json, application/vnd.clip2md.desktop-local-ai-v1+json' },
+                        headers: { 'X-API-Key': this.settings.apiKey, Accept: 'application/json' },
                         throw: false,
                     });
                     if (response.status === 404) {
@@ -1321,8 +1294,7 @@ export class SyncService {
         cloudVersionKey: string,
     ): Promise<SyncResult | null> {
         if (
-            task.desktop_input
-            || task.subscription_context
+            task.subscription_context
             || this.noteReplacement.has(task.id)
             || this.keptLocalConflictVersions[task.id] !== cloudVersionKey
         ) {
@@ -1753,9 +1725,6 @@ export class SyncService {
                     && [selectedTask.note_markdown_content, selectedTask.source_markdown_content]
                         .some(markdown => Boolean(markdown && (markdown.includes('![') || /<img\b/i.test(markdown))))),
         };
-        if (localizedTask.desktop_input) {
-            localizedTask.title = localizedTask.ai_title || null;
-        }
         let body = this.renderBodyTemplate(template, localizedTask);
         if (task.ack_scope?.image_mode === 'disabled' && this.settings.imageMode === 'disabled') body = this.stripImages(body) || '';
         const finalize = async (result: SyncResult): Promise<SyncResult> => {
@@ -1775,10 +1744,6 @@ export class SyncService {
             return this.ignoredResult(task.id);
         }
 
-        if (localizedTask.desktop_input) {
-            const result = await this.writeDesktopAI(vault,localizedTask,folder,body,assetResult,mappedPath);
-            return finalize(result);
-        }
         if (localizedTask.subscription_context) {
             try {
                 return finalize(await this.writeSubscription(vault, localizedTask, folder, body, assetResult, mappedPath));
@@ -2100,46 +2065,6 @@ export class SyncService {
         return finalize(this.completedResult(task.id, createPath, assetResult));
     }
 
-    private async writeDesktopAI(vault: Vault, task: SyncTask, folder: string, body: string,
-        assets: Pick<SyncResult, 'pendingAssets'|'failedAssets'|'localizedAssetCount'|'unlocalizedImages'>, mappedPath?: string): Promise<SyncResult> {
-        const template=parseDocument(this.settings.frontmatterTemplate.replace(/^---\r?\n/, '').replace(/\r?\n---[ \t]*$/, ''));
-        const fields:string[]=['clip2md_ai_title'];
-        if(isMap(template.contents))for(const pair of template.contents.items)if(isScalar(pair.key)&&isScalar(pair.value)&&typeof pair.value.value==='string'&&(/\{\{(?:title|note_content)\}\}/.test(pair.value.value)||pair.value.value.includes('{{note_title}}')&&this.getNoteTitle(task)===task.ai_title))fields.push(String(pair.key.value));
-        let rendered=this.renderSingleTask(task,body,true);
-        if(task.subscription_context)rendered=withMetadata(rendered,{...task.subscription_context,task_id:task.id,title:this.getNoteTitle(task),url:task.url});
-        const front=/^(---\r?\n)([\s\S]*?)(\r?\n---)/.exec(rendered);
-        if(front) {const doc=parseDocument(front[2]); if(doc.errors.length)throw new LocalAIConflict("笔记属性无效");doc.set('clip2md_ai_title',task.ai_title||'');rendered=front[1]+doc.toString().trimEnd()+front[3]+rendered.slice(front[0].length);}
-        await this.ensureFolder(vault,folder);
-        const path=mappedPath || this.nextAvailableMarkdownPath(vault,`${folder}/${this.generateFilename(task)}`);
-        const file=vault.getFileByPath(path);
-        let next:string, warning:string|undefined;
-        if(file) {
-            const before=await vault.read(file);
-            try {
-                if(await localSourceChanged(before,task.id))warning="本地原文已修改或原文区缺失，已保留；智能笔记基于回传时的原文快照。";
-                next=await updateLocalAI(before,rendered,task.id,task.desktop_input!.id,fields,{ai:task.note_markdown_content||"",title:task.ai_title||""});
-            } catch(error) {
-                if(!(error instanceof LocalAIConflict))throw error;
-                if(this.authorizedDesktopMigrations.get(task.id)!==before) {
-                    this.desktopMigrations.set(task.id,{before,rendered,path});
-                    return {filepath:path,skipped:true,desktopConflict:true,reason:error.message,...assets};
-                }
-                // Explicit migration appends a fresh AI region, preserving every original byte.
-                const title=slot('title',task.id,999,task.ai_title||'');
-                next=await identifyLocalAI(before.replace(/<!-- clip2md-desktop:v1:[^\n]+ -->/g,'').replace(/<!-- \/?clip2md-(?:ai|source|title)(?::v1)?:[^>]+ -->/g,'')+`\n\n## 智能笔记 ${title}\n\n`+slot('ai',task.id,999,task.note_markdown_content||''),task.id,task.desktop_input!.id,[]);
-                this.authorizedDesktopMigrations.delete(task.id);
-                // Keep the migration layout stable on subsequent updates.
-                this.desktopMigrations.delete(task.id);
-            }
-            await vault.process(file,current=>{if(current!==before)throw new LocalAIConflict('写入期间笔记已变化');return next;});
-        } else {
-            next=await identifyLocalAI(rendered,task.id,task.desktop_input!.id,fields);
-            await vault.create(path,next);
-        }
-        this.taskFileMap[task.id]=path;
-        return {...this.completedResult(task.id,path,assets),warning};
-    }
-
     private async writeSubscription(vault: Vault, task: SyncTask, folder: string, body: string,
         assets: Pick<SyncResult, 'pendingAssets' | 'failedAssets' | 'localizedAssetCount' | 'unlocalizedImages'>,
         mappedPath?: string): Promise<SyncResult> {
@@ -2226,7 +2151,7 @@ export class SyncService {
         const filepath = result.filepath!;
         const file = vault.getAbstractFileByPath(filepath);
         if (!(file instanceof TFile)) return { ...result, selectedContentWritten: false };
-        const scope = task.subscription_context && !task.desktop_input ? 'subscription-v1' as const : undefined;
+        const scope = task.subscription_context ? 'subscription-v1' as const : undefined;
         const savedFile = await vault.read(file);
         const rawContent = savedTaskContent(savedFile, task.id, scope);
         const content = !scope && !savedFile.includes('<!-- clip2md-task-start:') ? projectLocalProperties(rawContent,sourcePropertyKeys(this.settings.frontmatterTemplate)) : rawContent;
@@ -2383,7 +2308,7 @@ export class SyncService {
             method: 'GET',
             headers: {
                 'X-API-Key': this.settings.apiKey,
-                Accept: 'application/json, application/vnd.clip2md.desktop-local-ai-v1+json',
+                Accept: 'application/json',
             },
             throw: false,
         });
@@ -3108,38 +3033,7 @@ export class SyncService {
             '{{ai_summary}}': (task.ai_one_liner || task.summary || '').trim(),
             '{{ai_one_liner}}': (task.ai_one_liner || '').trim(),
         };
-        for(const name of Object.keys(LOCAL_VARIABLES)) {
-            const value = task.local_values?.[name];
-            replacements[`{{${name}}}`] = value === undefined ? ''
-                : ['local_cover', 'local_media', 'local_gallery'].includes(name) ? renderLocalMedia(name, value)
-                : name === 'local_transcript' ? renderLocalTranscript(value, task.local_values?.local_media || [])
-                : name === 'local_source_note' ? renderLocalSourceNote(value)
-                : name === 'local_assets' && Array.isArray(value) ? value.map(file=>`[本地素材](/${encodeURI(file)})`).join('\n\n')
-                : name === 'local_transcript_link' ? `[本地转写](/${encodeURI(String(value))})` : String(value);
-        }
-        if(task.desktop_input) {
-            let index=0;
-            return template.replace(/\{\{[a-z_]+\}\}/g,token=>{
-                const occurrence=index++;
-                if(token==='{{content}}') {
-                    const ai=this.settings.syncContentMode==='source'||!noteContent.trim()?'':slot('ai',task.id,occurrence,noteContent);
-                    const source=this.settings.syncContentMode==='note'||!sourceContent.trim()?'':slot('source',task.id,occurrence,sourceContent);
-                    return this.combineContent(ai, source);
-                }
-                if(token==='{{note_content}}')return slot('ai',task.id,occurrence,noteContent);
-                if(token==='{{source_content}}')return slot('source',task.id,occurrence,sourceContent);
-                if(token==='{{source_content_highlighted}}')return slot('source',task.id,occurrence,sourceContentHighlighted);
-                if(token==='{{title}}' || token==='{{note_title}}' && this.getNoteTitle(task)===task.ai_title)return slot('title',task.id,occurrence,task.ai_title||'');
-                return replacements[token] ?? token;
-            });
-        }
-        let occurrence=0;
-        return template.replace(/\{\{([a-z_]+)\}\}/g,(token,name:string)=>{
-            if (!(name in LOCAL_VARIABLES)) return replacements[token] ?? token;
-            const value = replacements[token] || '';
-            // Keep embeds outside HTML-comment blocks so Markdown renders them.
-            return renderLocalToken(name, task.id, occurrence++, value && ['local_cover', 'local_media', 'local_gallery'].includes(name) ? `\n\n${value}\n\n` : value);
-        });
+        return template.replace(/\{\{[a-z_]+\}\}/g, token => replacements[token] ?? token);
     }
 
     private extractTitle(markdown: string): string {
