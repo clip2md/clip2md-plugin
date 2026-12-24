@@ -2979,4 +2979,30 @@ describe('SyncService', () => {
             .map(p => vault.content(p));
         expect(backups).toContain(editedDailyAgain);
     });
+
+    it('does not download unrendered note images when syncing source-only mode without ack_scope', async () => {
+        const vault = new FakeVault();
+        const service = new SyncService(makeSettings({
+            syncContentMode: 'source',
+            imageMode: 'local',
+        }));
+        requestUrlMock.mockResolvedValue({
+            status: 200,
+            headers: { 'content-type': 'image/png', 'x-asset-status': 'READY' },
+            arrayBuffer: pngBytes(),
+        });
+        const task = makeTask({
+            id: 62555,
+            ack_scope: undefined,
+            note_markdown_content: '![note-only](https://media.clip2md.cn/assets/note-only.png)',
+            source_markdown_content: '![src-only](https://media.clip2md.cn/assets/src-only.png)',
+        });
+        const result = await service.renderToVault(vault as never, task, 'Clippings', '{{content}}');
+        expect(result.skipped).toBe(false);
+        expect(result.localizedAssetCount).toBe(1);
+        const downloaded = vault.paths().filter(p => p.startsWith('Clippings/_assets/task-62555/'));
+        expect(downloaded).toHaveLength(1);
+        expect(requestUrlMock).toHaveBeenCalledTimes(1);
+        expect(requestUrlMock.mock.calls[0][0].url).toContain('src-only.png');
+    });
 });

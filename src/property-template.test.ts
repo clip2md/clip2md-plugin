@@ -97,4 +97,18 @@ describe('editable source property templates',()=>{
         expect(propertyBindings(template).map(binding=>binding.field)).toEqual(['author','likes','assets']);
         expect(projectLocalProperties(after)).toContain('作者: 新作者');
     });
+    it('never wraps long WeChat image_detail URLs across lines with YAML backslash continuations',()=>{
+        const urlTemplate='---\ntitle: "测试"\nurl: "{{url}}"\n作者: {{local_author}}\ntask_id: {{task_id}}\n---';
+        const url59601='https://mp.weixin.qq.com/s?t=pages/image_detail&scene=1&from_masonry=1&__biz=MzY5OTUzMjMxOA==&mid=2247483927&idx=1&sn=bc0511e2d1ce1daae825419eff0016b8&sharer_shareinfo_first=09860faea735a93a6d81daf3bf2bdc4d&sharer_shareinfo=09860faea735a93a6d81daf3bf2bdc4d#wechat_redirect';
+        const url61621='https://mp.weixin.qq.com/s?t=pages/image_detail&scene=1&from_masonry=1&__biz=MzY5MjM4OTg3OA==&mid=2247484195&idx=1&sn=697d76e969539b6a336005ddc76e0847&sharer_shareinfo_first=ab1673a138fb9381e35b7c7ab21c2f43&sharer_shareinfo=ab1673a138fb9381e35b7c7ab21c2f43#wechat_redirect';
+        const rendered59601=renderLocalPropertyValues(urlTemplate,{},v=>v.replace('{{url}}',url59601).replace('{{task_id}}','59601'));
+        const rendered61621=renderLocalPropertyValues(urlTemplate,{},v=>v.replace('{{url}}',url61621).replace('{{task_id}}','61621'));
+        const line59601=rendered59601.split('\n').find(line=>line.startsWith('url:'))!;
+        const line61621=rendered61621.split('\n').find(line=>line.startsWith('url:'))!;
+        expect(line59601).toContain(url59601);
+        expect(line61621).toContain(url61621);
+        expect(line59601).not.toBe(line61621);
+        expect(rendered59601).not.toContain('\\\n');
+        expect(rendered61621).not.toContain('\\\n');
+    });
 });

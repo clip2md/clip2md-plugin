@@ -33,7 +33,7 @@ export function removeDesktopTokens(template: string, yaml = false): string {
     if (!strip(value).trim()) doc.contents.items.splice(doc.contents.items.indexOf(pair), 1);
     else pair.value.value = strip(value);
   }
-  return `${match[1]}${restore(doc.toString()).trimEnd()}${match[3]}${strip(match[4])}`;
+  return `${match[1]}${restore(doc.toString({ lineWidth: 0 })).trimEnd()}${match[3]}${strip(match[4])}`;
 }
 export const renderLocalMedia = (_name: string, _value: unknown): string => "";
 export const renderLocalSourceNote = (_value: unknown): string => "";
@@ -55,7 +55,7 @@ export function preserveLocalTemplateValues(before: string, after: string, taskI
     for (const binding of propertyBindings(propertyTemplate)) {
       if (oldDoc.has(binding.key)) nextDoc.set(binding.key, oldDoc.get(binding.key));
     }
-    after = next[1] + nextDoc.toString().trimEnd() + next[3] + after.slice(next[0].length);
+    after = next[1] + nextDoc.toString({ lineWidth: 0 }).trimEnd() + next[3] + after.slice(next[0].length);
   }
   return after;
 }

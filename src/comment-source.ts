@@ -32,7 +32,7 @@ export function withCommentProperties(content: string, source: CommentSource, lo
     if (yaml.errors.length) throw new Error('评论笔记属性 YAML 无效，已保留原文件');
     for (const [key, value] of Object.entries(commentProperties(source))) yaml.set(key, value);
     yaml.set('主笔记', localLink);
-    return `---\n${yaml.toString()}---\n` + (match ? content.slice(match[0].length) : '\n' + content);
+    return `---\n${yaml.toString({ lineWidth: 0 })}---\n` + (match ? content.slice(match[0].length) : '\n' + content);
 }
 
 // A stable projection protects the source metadata in deletion receipts while
@@ -76,6 +76,6 @@ export async function refreshCommentLinks(vault: Vault, map: Record<number, stri
         if (!next || yaml.get('主笔记')) continue;
         yaml.set('主笔记', next);
         await vault.process(file, current => current === before
-            ? `---\n${yaml.toString()}---\n${current.slice(match[0].length)}` : current);
+            ? `---\n${yaml.toString({ lineWidth: 0 })}---\n${current.slice(match[0].length)}` : current);
     }
 }

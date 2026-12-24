@@ -49,7 +49,7 @@ export function withMetadata(content: string, metadata: ManagedMetadata): string
         throw new SubscriptionConflict('笔记身份与同步任务不一致');
     }
     yaml.set('clip2md', JSON.parse(JSON.stringify(metadata)));
-    const header = `---\n${yaml.toString()}---\n`;
+    const header = `---\n${yaml.toString({ lineWidth: 0 })}---\n`;
     return match ? header + content.slice(match[0].length) : header + '\n' + content;
 }
 export function stripFrontmatter(content: string): string { return content.replace(frontmatter, ''); }

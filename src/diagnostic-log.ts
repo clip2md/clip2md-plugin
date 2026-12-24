@@ -7,7 +7,7 @@ import { localTimers } from "./local-timers";
 
 export const LOG_LIMIT = 10 * 1024 * 1024;
 const BUFFER_LIMIT = 1024 * 1024;
-const FIELDS = new Set("status platform feature taskId count attempt durationMs httpStatus code source protocol available stage reason".split(" "));
+const FIELDS = new Set("status platform feature taskId count attempt durationMs httpStatus code source protocol available stage reason outcome cancelReason resultCount resultType skipReason localArtifactCount".split(" "));
 export type PluginId = "clipmd";
 export interface ErrorDetail { name: string; message: string; stack?: string; code?: string; cause?: ErrorDetail; }
 export interface LogEntry {

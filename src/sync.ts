@@ -1699,22 +1699,35 @@ export class SyncService {
         if (earlyKeptLocal) {
             return earlyKeptLocal;
         }
-        const selectedTask = task.ack_scope ? {
+        const wantsNoteByMode = this.settings.syncContentMode !== 'source';
+        const wantsSourceByMode = this.settings.syncContentMode !== 'note';
+        const templateUsesContent = template.includes('{{content}}');
+        const templateUsesNote = templateUsesContent || template.includes('{{note_content}}');
+        const templateUsesSource = templateUsesContent
+            || template.includes('{{source_content}}')
+            || template.includes('{{source_content_highlighted}}');
+        const localizeNote = task.ack_scope
+            ? wantsNoteByMode
+            : wantsNoteByMode && templateUsesNote;
+        const localizeSource = task.ack_scope
+            ? wantsSourceByMode
+            : wantsSourceByMode && templateUsesSource;
+        const selectedTask = {
             ...task,
-            note_markdown_content: this.settings.syncContentMode === 'source' ? null : task.note_markdown_content,
-            source_markdown_content: this.settings.syncContentMode === 'note' ? null : task.source_markdown_content,
-        } : task;
+            note_markdown_content: localizeNote ? task.note_markdown_content : null,
+            source_markdown_content: localizeSource ? task.source_markdown_content : null,
+        };
         const referenceFolder = this.shouldMergeDaily(task) && mappedFilePresent && mappedPath
             ? mappedPath.split('/').slice(0, -1).join('/') : folder;
         const localized = await this.localizeTaskImages(vault, selectedTask, folder, referenceFolder);
         // Explicit custom template variables retain their existing meaning.
         // Only the selected fields are localized; additional remote images in
         // a custom template will be caught by the final-file verification.
-        const localizedTask = task.ack_scope ? {
+        const localizedTask = {
             ...task,
-            note_markdown_content: this.settings.syncContentMode === 'source' ? task.note_markdown_content : localized.task.note_markdown_content,
-            source_markdown_content: this.settings.syncContentMode === 'note' ? task.source_markdown_content : localized.task.source_markdown_content,
-        } : localized.task;
+            note_markdown_content: localizeNote ? localized.task.note_markdown_content : task.note_markdown_content,
+            source_markdown_content: localizeSource ? localized.task.source_markdown_content : task.source_markdown_content,
+        };
         const assetResult = {
             pendingAssets: localized.pendingAssets,
             failedAssets: localized.failedAssets,

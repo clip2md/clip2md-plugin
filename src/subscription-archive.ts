@@ -145,7 +145,7 @@ export async function rebuildSubscriptionArchive(app: App, accountId: string, co
         if (!file) {
             await ensureArchiveFolder(app.vault, path.split('/').slice(0, -1).join('/'));
             const yaml = parseDocument(''); yaml.set('clip2md_index', { account_id: accountId, subscription_id: id, blogger_name: name });
-            file = await app.vault.create(path, `---\n${yaml.toString()}---\n\n${body}\n\n## 我的整理\n\n`);
+            file = await app.vault.create(path, `---\n${yaml.toString({ lineWidth: 0 })}---\n\n${body}\n\n## 我的整理\n\n`);
         } else {
             const before = await app.vault.read(file);
             try {

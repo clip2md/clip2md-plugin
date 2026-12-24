@@ -107,5 +107,5 @@ export function renderLocalPropertyValues(template:string,values:Record<string,u
             const value=values[markers.get(marker)!];return value===undefined?'':typeof value==='string'?value:JSON.stringify(value)??'';
         });
     }
-    return match[1]+doc.toString().trimEnd()+match[3];
+    return match[1]+doc.toString({lineWidth:0}).trimEnd()+match[3];
 }

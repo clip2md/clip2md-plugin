@@ -97,4 +97,34 @@ describe('bounded detailed diagnostics', () => {
     expect(new TextEncoder().encode(JSON.stringify(report)).length).toBeLessThanOrEqual(1200 * 1024);
     logger.stop();
   });
+  it('retains structured queue outcome, cancellation and artifact count fields while filtering arbitrary strings', async () => {
+    const { logger, files } = fixture();
+    logger.log('queue.finished', {
+      taskId: 62555,
+      feature: 'comments',
+      status: 'complete',
+      outcome: 'empty',
+      resultCount: 0,
+      resultType: 'verified_empty',
+      skipReason: 'zero_comments',
+      localArtifactCount: 0,
+      cancelReason: 'note_missing',
+      message: 'should be filtered out because message is not in FIELDS',
+    });
+    await logger.flush();
+    const entry = readLog(files.get(logger.path)!).entries[0];
+    expect(entry.fields).toMatchObject({
+      taskId: 62555,
+      feature: 'comments',
+      status: 'complete',
+      outcome: 'empty',
+      resultCount: 0,
+      resultType: 'verified_empty',
+      skipReason: 'zero_comments',
+      localArtifactCount: 0,
+      cancelReason: 'note_missing',
+    });
+    expect(entry.fields).not.toHaveProperty('message');
+    logger.stop();
+  });
 });
