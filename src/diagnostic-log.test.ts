@@ -109,6 +109,7 @@ describe('bounded detailed diagnostics', () => {
       skipReason: 'zero_comments',
       localArtifactCount: 0,
       cancelReason: 'note_missing',
+      resolution: '360x640',
       message: 'should be filtered out because message is not in FIELDS',
     });
     await logger.flush();
@@ -123,6 +124,7 @@ describe('bounded detailed diagnostics', () => {
       skipReason: 'zero_comments',
       localArtifactCount: 0,
       cancelReason: 'note_missing',
+      resolution: '360x640',
     });
     expect(entry.fields).not.toHaveProperty('message');
     logger.stop();
