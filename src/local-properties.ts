@@ -156,7 +156,8 @@ export function mergeLocalProperties(
       if (
         !replace &&
         current[field] !== undefined &&
-        JSON.stringify(current[field]) !== JSON.stringify(previous[field])
+        JSON.stringify(current[field]) !== JSON.stringify(previous[field]) &&
+        JSON.stringify(current[field]) !== JSON.stringify(incoming[field])
       )
         preserved.push(field);
       else (next as Record<string, unknown>)[field] = incoming[field];

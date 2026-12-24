@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseDocument } from 'yaml';
 import { applySourceProperties, propertyBindings, readSourceProperties, renderLocalPropertyValues, sourcePropertyKeys, withSourceNotePropertyTemplate, withSourcePropertyTemplate } from './property-template';
 import { preserveLocalTemplateValues } from './desktop-variables';
-import { projectLocalProperties } from './local-properties';
+import { mergeLocalProperties, projectLocalProperties } from './local-properties';
 import { NEW_DEFAULT_FRONTMATTER_TEMPLATE } from './settings';
 
 const template='---\ntitle: Cloud\n作者: {{local_author}}\n点赞数: {{local_likes}}\n本地素材: {{local_assets}}\n---';
@@ -110,5 +110,14 @@ describe('editable source property templates',()=>{
         expect(line59601).not.toBe(line61621);
         expect(rendered59601).not.toContain('\\\n');
         expect(rendered61621).not.toContain('\\\n');
+    });
+    it('does not mark identical values as preserved in mergeLocalProperties',()=>{
+        const merged=mergeLocalProperties(
+            {author:'原作者',assets:['a.jpg','b.mp4']},
+            {author:'原作者',assets:['a.jpg','b.mp4']},
+            {},
+        );
+        expect(merged.preserved).toEqual([]);
+        expect(merged.next).toEqual({author:'原作者',assets:['a.jpg','b.mp4']});
     });
 });
