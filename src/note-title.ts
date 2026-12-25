@@ -1,6 +1,6 @@
 import type { SyncTask } from './sync';
 import type { BijiSyncSettings } from './settings';
-import { extractDouyinTitleHashtags, isDouyinTask } from './douyin-title';
+import { extractDouyinTitleHashtags, isDouyinTask, mergeTaskTags } from './douyin-title';
 
 export type TitleMode = 'website' | 'source' | 'task' | 'custom';
 export interface ResolvedNoteTitle {
@@ -35,6 +35,20 @@ export function resolveNoteTitleDetails(settings: BijiSyncSettings, task: SyncTa
     const rawTitle = resolveRawNoteTitle(settings, task, source, createdDate);
     if (settings.stripDouyinTitleHashtags && isDouyinTask(task)) {
         const extracted = extractDouyinTitleHashtags(rawTitle);
+        if (extracted.allHashtags && settings.titleMode !== 'source' && settings.titleMode !== 'custom') {
+            const aiCandidate = task.title?.trim() || '';
+            if (aiCandidate && aiCandidate !== rawTitle.trim()) {
+                const aiExtracted = extractDouyinTitleHashtags(aiCandidate);
+                if (!aiExtracted.allHashtags && aiExtracted.cleanTitle) {
+                    return {
+                        title: aiExtracted.cleanTitle,
+                        rawTitle: rawTitle.trim(),
+                        hashtags: mergeTaskTags(extracted.hashtags, aiExtracted.hashtags),
+                        changed: true,
+                    };
+                }
+            }
+        }
         return {
             title: extracted.cleanTitle,
             rawTitle: rawTitle.trim(),

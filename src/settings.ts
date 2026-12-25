@@ -972,7 +972,7 @@ export class BijiSyncSettingTab extends PluginSettingTab {
 
         new Setting(organization)
             .setName('去除抖音标题中的 #话题 标签')
-            .setDesc('仅对抖音内容生效：从笔记标题和文件名中移除 #话题，并自动写入属性 tags，同时保留原始标题。')
+            .setDesc('仅对抖音内容生效：从笔记标题中移除 #话题（含纯话题与“# 话题”格式）并自动写入属性 tags，同时保留原始标题；文件名会自动清理 Obsidian 链接禁用字符（# ^ [ ] |）。')
             .addToggle(toggle => toggle
                 .setValue(this.plugin.settings.stripDouyinTitleHashtags === true)
                 .onChange(value => {

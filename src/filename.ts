@@ -2,8 +2,41 @@ export const MAX_SEGMENT_CHARS = 120;
 export const MAX_SEGMENT_UTF8_BYTES = 200;
 export const MAX_FILENAME_UTF8_BYTES = 255;
 
-const FORBIDDEN_FILENAME_CHARS = '<>:"/\\|?*';
+const FORBIDDEN_FILENAME_CHARS = '<>:"/\\|?*^';
+const OBSIDIAN_BRACKET_MAP: Record<string, string> = {
+    '[': '【',
+    ']': '】',
+};
+const WORD_CHAR_PATTERN = /[\p{L}\p{N}]/u;
+const DELIMITER_CHAR_PATTERN = /[\s\p{P}\p{S}]/u;
 const WINDOWS_RESERVED_BASENAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+function stripObsidianHashChars(value: string): string {
+    if (!value.includes('#')) return value;
+    const chars = Array.from(value);
+    let out = '';
+    let i = 0;
+    while (i < chars.length) {
+        if (chars[i] !== '#') {
+            out += chars[i];
+            i += 1;
+            continue;
+        }
+        const prev = i > 0 ? chars[i - 1] : '';
+        while (i < chars.length && chars[i] === '#') {
+            i += 1;
+        }
+        const next = i < chars.length ? chars[i] : '';
+        if (prev && next && WORD_CHAR_PATTERN.test(prev) && WORD_CHAR_PATTERN.test(next)) {
+            out += ' ';
+        } else if ((!prev || DELIMITER_CHAR_PATTERN.test(prev)) && (next === ' ' || next === '\t')) {
+            while (i < chars.length && (chars[i] === ' ' || chars[i] === '\t')) {
+                i += 1;
+            }
+        }
+    }
+    return out.replace(/[ \t]{2,}/g, ' ');
+}
 
 function codePointUtf8Bytes(codePoint: number): number {
     if (codePoint <= 0x7f) return 1;
@@ -49,14 +82,18 @@ export function truncateByCodePointsAndUtf8(
 
 /**
  * Sanitize one path or filename segment (without file extension) so that it is
- * safe across Android/Linux/macOS/iOS (255 UTF-8 byte NAME_MAX) and Windows.
+ * safe across Android/Linux/macOS/iOS (255 UTF-8 byte NAME_MAX), Windows,
+ * and Obsidian wikilinks (`# ^ [ ] |`).
  */
 export function sanitizePathSegment(
     value: string,
     maxBytes = MAX_SEGMENT_UTF8_BYTES,
     maxChars = MAX_SEGMENT_CHARS,
 ): string {
-    const cleaned = Array.from(value, char => {
+    const normalized = stripObsidianHashChars(value);
+    const cleaned = Array.from(normalized, char => {
+        const bracket = OBSIDIAN_BRACKET_MAP[char];
+        if (bracket) return bracket;
         const codePoint = char.codePointAt(0)!;
         return isForbiddenFilenameCodePoint(char, codePoint) ? '_' : char;
     }).join('').trim();

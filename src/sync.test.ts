@@ -850,6 +850,52 @@ describe('SyncService', () => {
         expect(String(vault.content(result.filepath!))).toContain(sourceTitle);
     });
 
+    it('sanitizes Obsidian link-breaking characters (# ^ [ ] |) in filenames and folders while preserving frontmatter titles', async () => {
+        const service = new SyncService(makeSettings({
+            titleMode: 'website',
+            filenameTemplate: NEW_DEFAULT_FILENAME_TEMPLATE,
+            frontmatterTemplate: NEW_DEFAULT_FRONTMATTER_TEMPLATE,
+            imageMode: 'disabled',
+        }));
+        const vault = new FakeVault();
+
+        const cases: Array<{ id: number; raw: string; expectedFile: string }> = [
+            { id: 42001, raw: '#教育反思 #励志演讲 #正能量', expectedFile: '2026-08-08-教育反思 励志演讲 正能量.md' },
+            { id: 42002, raw: '# 教育反思 # 励志演讲 # 正能量', expectedFile: '2026-08-08-教育反思 励志演讲 正能量.md' },
+            { id: 42003, raw: '#教育反思#励志演讲#正能量', expectedFile: '2026-08-08-教育反思 励志演讲 正能量.md' },
+            { id: 42004, raw: '[精选] C# 教程 ^2 | 入门', expectedFile: '2026-08-08-【精选】 C 教程 _2 _ 入门.md' },
+            { id: 42005, raw: 'C#入门', expectedFile: '2026-08-08-C 入门.md' },
+        ];
+
+        for (const item of cases) {
+            const caseVault = new FakeVault();
+            const result = await service.renderToVault(
+                caseVault as never,
+                makeTask({ id: item.id, display_title: item.raw, source_title: item.raw, title: item.raw }),
+                'Clip2MD/{{source_title}}',
+                '{{content}}',
+            );
+            expect(result.filepath).not.toBeNull();
+            expect(result.filepath).not.toMatch(/[#^\[\]|]/);
+            expect(result.filepath!.split('/').pop()).toBe(item.expectedFile);
+            const content = String(caseVault.content(result.filepath!));
+            expect(content).toContain(`title: ${JSON.stringify(item.raw)}`);
+        }
+
+        // Pure hash-only title with {{source_title}} template falls back cleanly to untitled-{id}
+        const hashOnlyService = new SyncService(makeSettings({
+            filenameTemplate: '{{source_title}}',
+            imageMode: 'disabled',
+        }));
+        const hashOnly = await hashOnlyService.renderToVault(
+            vault as never,
+            makeTask({ id: 42006, source_title: '###', display_title: '###', title: '###' }),
+            'Clip2MD',
+            '{{content}}',
+        );
+        expect(hashOnly.filepath).toBe('Clip2MD/untitled-42006.md');
+    });
+
     it('keeps long source titles within the UTF-8 byte segment limit across Android/macOS/Linux filesystems', async () => {
         const service = new SyncService(makeSettings({
             filenameTemplate: '{{source_title}}',

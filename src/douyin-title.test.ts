@@ -101,38 +101,58 @@ describe('douyin title hashtag extraction and YAML integration', () => {
             cleanTitle: 'AI 工具提效分享',
             hashtags: ['AI工具', '效率神器', 'douyin_tips', 'chat-gpt'],
             changed: true,
+            allHashtags: false,
         });
 
         expect(extractDouyinTitleHashtags('今天学会了！#AI工具#效率神器 #AI工具')).toEqual({
             cleanTitle: '今天学会了！',
             hashtags: ['AI工具', '效率神器'],
             changed: true,
+            allHashtags: false,
         });
 
         expect(extractDouyinTitleHashtags('#开头话题 | 干货分享 — #尾部话题')).toEqual({
             cleanTitle: '干货分享',
             hashtags: ['开头话题', '尾部话题'],
             changed: true,
+            allHashtags: false,
         });
 
         expect(extractDouyinTitleHashtags('第 #1 期 #2026 技巧 #AI工具')).toEqual({
             cleanTitle: '第 #1 期 #2026 技巧',
             hashtags: ['AI工具'],
             changed: true,
+            allHashtags: false,
         });
 
         expect(extractDouyinTitleHashtags('参考 https://example.com/docs#section-1 和 C#教程 #效率')).toEqual({
             cleanTitle: '参考 https://example.com/docs#section-1 和 C#教程',
             hashtags: ['效率'],
             changed: true,
+            allHashtags: false,
+        });
+
+        expect(extractDouyinTitleHashtags('参考 C# 教程 # 效率')).toEqual({
+            cleanTitle: '参考 C# 教程',
+            hashtags: ['效率'],
+            changed: true,
+            allHashtags: false,
+        });
+
+        expect(extractDouyinTitleHashtags('# 教育反思 # 励志演讲 # 正能量')).toEqual({
+            cleanTitle: '教育反思 励志演讲 正能量',
+            hashtags: ['教育反思', '励志演讲', '正能量'],
+            changed: true,
+            allHashtags: true,
         });
     });
 
-    it('keeps original title as fallback when title contains only hashtags', () => {
+    it('falls back to hash-free tag words when title contains only hashtags', () => {
         expect(extractDouyinTitleHashtags('#AI工具 #效率神器')).toEqual({
-            cleanTitle: '#AI工具 #效率神器',
+            cleanTitle: 'AI工具 效率神器',
             hashtags: ['AI工具', '效率神器'],
-            changed: false,
+            changed: true,
+            allHashtags: true,
         });
     });
 
@@ -180,7 +200,7 @@ describe('douyin title hashtag extraction and YAML integration', () => {
         expect(fm.source_title).toBe('工具评测: "AI" #AI工具 #效率神器 #123');
 
         const filename = service['generateFilename'](douyinTask);
-        expect(filename).toBe('2026-12-20-工具评测_ _AI_ #123.md');
+        expect(filename).toBe('2026-12-20-工具评测_ _AI_ 123.md');
 
         // {{source_title}} in body template remains untouched raw original title
         const bodyRendered = service['renderBodyTemplate']('{{note_title}} | {{source_title}} | {{tags}}', douyinTask);
@@ -195,17 +215,40 @@ describe('douyin title hashtag extraction and YAML integration', () => {
         expect(renderedWithExplicit.match(/^source_title:/gm)).toHaveLength(1);
         expect(parseFrontmatter(renderedWithExplicit).source_title).toBe('工具评测: "AI" #AI工具 #效率神器 #123');
 
-        // All-hashtag title keeps fallback title and does not inject redundant source_title, while still merging tags
+        // All-hashtag title without distinct AI title falls back to hash-free words, merges tags, and preserves source_title
         const onlyTagsTask = makeTask({
-            display_title: '#AI工具 #效率神器',
-            title: '#AI工具 #效率神器',
-            source_title: '#AI工具 #效率神器',
+            display_title: '#教育反思 #励志演讲 #正能量',
+            title: '#教育反思 #励志演讲 #正能量',
+            source_title: '#教育反思 #励志演讲 #正能量',
             tags: [],
         });
         const onlyTagsFm = parseFrontmatter(service.previewTask(onlyTagsTask));
-        expect(onlyTagsFm.title).toBe('#AI工具 #效率神器');
-        expect(onlyTagsFm.tags).toEqual(['AI工具', '效率神器']);
-        expect(onlyTagsFm).not.toHaveProperty('source_title');
+        expect(onlyTagsFm.title).toBe('教育反思 励志演讲 正能量');
+        expect(onlyTagsFm.tags).toEqual(['教育反思', '励志演讲', '正能量']);
+        expect(onlyTagsFm.source_title).toBe('#教育反思 #励志演讲 #正能量');
+        expect(service['generateFilename'](onlyTagsTask)).toBe('2026-12-20-教育反思 励志演讲 正能量.md');
+
+        // All-hashtag title with a distinct AI task title prefers AI title under website mode, but respects source mode
+        const allTagWithAiTask = makeTask({
+            display_title: '# 教育反思 # 励志演讲 # 正能量',
+            title: '恭禧演讲：真正的教育反思',
+            source_title: '# 教育反思 # 励志演讲 # 正能量',
+            tags: [],
+        });
+        const aiFallbackFm = parseFrontmatter(service.previewTask(allTagWithAiTask));
+        expect(aiFallbackFm.title).toBe('恭禧演讲：真正的教育反思');
+        expect(aiFallbackFm.tags).toEqual(['教育反思', '励志演讲', '正能量']);
+        expect(aiFallbackFm.source_title).toBe('# 教育反思 # 励志演讲 # 正能量');
+
+        const sourceModeService = new SyncService(makeSettings({ stripDouyinTitleHashtags: true, titleMode: 'source' }));
+        const sourceModeFm = parseFrontmatter(sourceModeService.previewTask(allTagWithAiTask));
+        expect(sourceModeFm.title).toBe('教育反思 励志演讲 正能量');
+        expect(sourceModeFm.source_title).toBe('# 教育反思 # 励志演讲 # 正能量');
+
+        // Even when stripDouyinTitleHashtags is OFF, generated filenames still strip Obsidian link-breaking # ^ [ ] |
+        const defaultOffService = new SyncService(makeSettings({ stripDouyinTitleHashtags: false }));
+        expect(defaultOffService['generateFilename'](onlyTagsTask)).toBe('2026-12-20-教育反思 励志演讲 正能量.md');
+        expect(defaultOffService['generateFilename'](allTagWithAiTask)).toBe('2026-12-20-教育反思 励志演讲 正能量.md');
 
         // Non-Douyin task is completely untouched even when enabled
         const xhsTask = makeTask({

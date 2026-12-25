@@ -8,10 +8,11 @@ export interface DouyinHashtagExtraction {
     cleanTitle: string;
     hashtags: string[];
     changed: boolean;
+    allHashtags: boolean;
 }
 
 const URL_PATTERN = /https?:\/\/[^\s"'<>)\]]+/gi;
-const HASHTAG_PATTERN = /#([\p{L}\p{N}_-]+)/gu;
+const HASHTAG_PATTERN = /# ?([\p{L}\p{N}_-]+)/gu;
 const PRECEDING_BOUNDARY = /[\s\p{P}\p{S}]/u;
 const LEADING_SEPARATORS = /^[\s|｜\-–—·/,:：，、]+/;
 const TRAILING_SEPARATORS = /[\s|｜\-–—·/,:：，、]+$/;
@@ -42,7 +43,7 @@ export function isDouyinTask(task: DouyinTitleTarget): boolean {
 export function extractDouyinTitleHashtags(rawTitle: string): DouyinHashtagExtraction {
     const trimmed = typeof rawTitle === 'string' ? rawTitle.trim() : '';
     if (!trimmed) {
-        return { cleanTitle: '', hashtags: [], changed: false };
+        return { cleanTitle: '', hashtags: [], changed: false, allHashtags: false };
     }
 
     const urlRanges: Array<[number, number]> = [];
@@ -83,7 +84,7 @@ export function extractDouyinTitleHashtags(rawTitle: string): DouyinHashtagExtra
     }
 
     if (spans.length === 0) {
-        return { cleanTitle: trimmed, hashtags: [], changed: false };
+        return { cleanTitle: trimmed, hashtags: [], changed: false, allHashtags: false };
     }
 
     let stripped = '';
@@ -102,13 +103,20 @@ export function extractDouyinTitleHashtags(rawTitle: string): DouyinHashtagExtra
         .trim();
 
     if (!cleanTitle) {
-        return { cleanTitle: trimmed, hashtags, changed: false };
+        const fallbackTitle = hashtags.join(' ');
+        return {
+            cleanTitle: fallbackTitle || trimmed,
+            hashtags,
+            changed: Boolean(fallbackTitle) && fallbackTitle !== trimmed,
+            allHashtags: hashtags.length > 0,
+        };
     }
 
     return {
         cleanTitle,
         hashtags,
         changed: cleanTitle !== trimmed,
+        allHashtags: false,
     };
 }
 
