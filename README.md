@@ -6,22 +6,35 @@
 
 ### Clip2MD 是什么
 
-[Clip2MD 官网](https://clip2.md)把网页、微信分享、图片和文档等内容整理为可检索的 Markdown 知识。你可以从浏览器插件、微信服务号和企业微信剪藏助手提交内容，在网页或小程序查看任务，再通过本插件将已完成的云端剪藏任务自动或手动同步到知识库。
+[Clip2MD 官网](https://clip2.md)是跨平台内容剪藏与 AI 知识整理工具，可将**微信公众号、小红书、抖音、B站、知乎、YouTube、小宇宙 / Apple 播客、网页正文、划词高亮、图片及 PDF / Word / 音频文档**整理为**纯净 Markdown 原文 + AI 智能笔记**。你可以从浏览器扩展、微信服务号、企业微信剪藏助手、微信小程序、网页或 AI 助手提交内容，再通过本插件将已完成的云端剪藏任务、图片、高亮批注与博主订阅自动或手动同步到当前知识库（支持桌面端与移动端）。
 
 ```text
-浏览器插件 / 微信分享 / 文件上传
-               ↓
-Clip2MD 云端：提取内容、生成智能笔记、管理任务
-               ↓
-网页 / 小程序管理 → Clip2MD 插件 → Markdown 笔记与本地图片
+浏览器扩展 / 微信服务号与企微助手 / 网页 / 小程序 / 文件上传
+                         ↓
+Clip2MD 云端：多平台正文提取、播客/视频转写、生成 AI 智能笔记与标签
+                         ↓
+Clip2MD 插件（纯云端同步）→ 纯净 Markdown 笔记、本地图片与博主订阅归档
 ```
+
+### 支持的云端剪藏来源
+
+| 内容类型 | 典型来源 | 说明 |
+| --- | --- | --- |
+| 公众号与网页文章 | 微信公众号、知乎回答/专栏、豆瓣日记、CSDN、通用网页与 AI 对话分享页 | 提取纯净 Markdown 正文并生成 AI 智能笔记与智能标签 |
+| 社交与视频平台 | 小红书图文/视频、抖音、B站、YouTube、微信视频号、微博、今日头条 | 支持正文/口播转写、要点提炼及可选抖音标题 `#话题` 剥离写入 YAML `tags` |
+| 长播客与会议音频 | 小宇宙播客、Apple Podcasts 单集、腾讯会议公开录制、MP3 / WAV / M4A / AAC（最长 3 小时） | 生成可检索逐字稿与结构化 AI 笔记 |
+| 速记、划词与文件 | 网页划词高亮与批注、灵感速记、图片、PDF / Word / Excel / PPT / TXT | 保留来源链接与 5 色高亮批注，支持多级 `/` 层级标签 |
+| 博主订阅 | 已订阅博主的云端新作品与订阅日报 | 自动归档至博主目录并维护关联索引，更新时保护个人批注 |
+
+### 官方入口
 
 | 入口 | 用途 |
 | --- | --- |
-| [官网](https://clip2.md) | 了解产品、网页剪藏及任务管理 |
-| [微信服务号与企业微信助手](https://clip2.md/mobile#mobile-guide) | 关注服务号，按欢迎指引添加助手，向助手发送支持的分享内容 |
-| [打开小程序](https://clip2.md/mobile#miniapp-launch) | 在微信内启动或扫码，查看任务、账号和设置 |
-| [用户群](https://clip2.md/mobile#community) | 产品交流与反馈；剪藏内容应发送给助手 |
+| [官网](https://clip2.md) | 了解产品、网页剪藏、同步设置及任务管理 |
+| [浏览器扩展安装](https://clip2.md/install) | 安装 Chrome / Edge / Firefox / 360 扩展，一键剪藏、划词高亮与搜索召回 |
+| [微信服务号与企业微信助手](https://clip2.md/mobile#mobile-guide) | 关注服务号，按欢迎指引添加助手，微信内转发链接/图文/聊天记录即可剪藏 |
+| [打开小程序](https://clip2.md/mobile#miniapp-launch) | 在微信内启动或扫码，随时查看任务、账号与同步设置 |
+| [用户群](https://clip2.md/mobile#community) | 产品交流与反馈；剪藏内容请直接发送给剪藏助手 |
 
 | 关注 Clip2MD 服务号 | 加入用户群 |
 | --- | --- |
@@ -29,11 +42,11 @@ Clip2MD 云端：提取内容、生成智能笔记、管理任务
 
 二维码无法显示或失效时，请打开对应的[官网微信入口](https://clip2.md/mobile)。小程序入口使用官网启动页，不是插件绑定码；GitHub 页面无需执行微信脚本。
 
-### 核心能力
+### 核心能力（纯云端同步）
 
 - **全平台云端同步**：支持桌面端与移动端（`isDesktopOnly: false`），通过微信扫码或手动输入 API Key 绑定设备，支持手动同步、启动后自动同步和定时同步。
-- **灵活模板与展示顺序**：支持自定义保存目录、文件名、YAML 属性模板和正文模板，并实时预览生成效果；“完整内容”可选择“智能笔记 → 原文”或“原文 → 智能笔记”展示顺序；支持可选剥离抖音标题 `#话题` 并合并写入 YAML `tags`（同时保留 `source_title`）。
-- **图片本地化与过滤规则**：可将剪藏内容中的图片下载保存到当前知识库并自动改写为本地相对链接，支持按星标、包含标签或排除标签过滤当前知识库的同步范围。
+- **纯净 Markdown 与 AI 笔记模板**：支持自定义保存目录、文件名、YAML 属性模板和正文模板，并实时预览生成效果；“完整内容”可选择“智能笔记 → 原文”或“原文 → 智能笔记”展示顺序；原生保留 `/` 多级层级标签，支持 `{{highlights}}` 与 `{{source_content_highlighted}}` 划线批注变量，并支持可选剥离抖音标题 `#话题` 合并写入 YAML `tags`（同时保留 `source_title`）。
+- **图片本地化与单库精准过滤**：可将剪藏内容中的图片下载保存到当前知识库并自动改写为本地相对链接；支持在单知识库按“仅同步星标任务”、包含标签或排除标签前缀过滤同步范围（配合云端过滤规则形成两层过滤，被排除任务保留在云端、绝不触发自动删除）。
 - **本地编辑保护与冲突对比**：重复同步时智能识别用户在笔记中的本地编辑，提供并排对比、保留本地修改或先备份至 `.clip2md-note-backups` 再应用云端更新的保护机制。
 - **博主订阅归档与日报**：支持将已订阅博主的云端作品按目录模板或单博主目录归档，维护关联索引、评论补充与订阅日报，并在更新时保护管理区域外的个人批注。
 
@@ -71,12 +84,25 @@ Clip2MD 云端：提取内容、生成智能笔记、管理任务
 
 ### What is Clip2MD?
 
-[Clip2MD](https://clip2.md) turns web pages, WeChat shares, images and documents into searchable Markdown knowledge. Capture content through the browser extension, WeChat service account / WeCom assistant, or file uploads; Clip2MD extracts content and generates structured notes in the cloud, and this plugin syncs completed tasks, images and creator subscriptions directly into your knowledge base on desktop and mobile.
+[Clip2MD](https://clip2.md) is a cross-platform web clipper and AI knowledge organizer that turns **WeChat Official Accounts, Xiaohongshu, Douyin, Bilibili, Zhihu, YouTube, Xiaoyuzhou / Apple Podcasts, web pages, highlighted snippets, images, PDFs & audio** into **clean Markdown + AI notes**. Capture via the browser extension, WeChat service account / WeCom assistant, mini program, web app or AI assistants, and use this plugin to sync completed cloud tasks, localized images, highlights and creator subscriptions directly into your vault on desktop and mobile.
+
+### Supported Cloud Clipping Sources
+
+| Content Type | Typical Sources | Highlights |
+| --- | --- | --- |
+| Articles & Web Pages | WeChat Official Accounts, Zhihu, Douban, CSDN, general web pages & shared AI chats | Clean Markdown extraction with structured AI notes & smart tags |
+| Social & Video | Xiaohongshu, Douyin, Bilibili, YouTube, WeChat Channels, Weibo, Toutiao | Content extraction & transcripts; optional Douyin `#hashtag` cleanup into YAML `tags` |
+| Podcasts & Audio | Xiaoyuzhou, Apple Podcasts episodes, Tencent Meeting recordings, MP3 / WAV / M4A / AAC (up to 3h) | Searchable full transcripts and structured AI summaries |
+| Snippets & Documents | Traceable web highlights & annotations, quick memos, images, PDF / Word / Excel / PPT / TXT | Preserves source URLs, 5-color highlights & hierarchical `/` tags |
+| Creator Subscriptions | Subscribed creators' cloud updates & daily digests | Auto-archived into creator folders with index & annotation protection |
+
+### Official Entry Points
 
 | Entry | Purpose |
 | --- | --- |
-| [Website](https://clip2.md) | Product overview, web clipping and task management |
-| [WeChat service account / WeCom assistant](https://clip2.md/mobile#mobile-guide) | Follow the service account, add the assistant using its welcome instructions, and send supported shares to the assistant |
+| [Website](https://clip2.md) | Product overview, web clipping, sync settings and task management |
+| [Browser Extensions](https://clip2.md/install) | Chrome / Edge / Firefox / 360 extension for one-click clipping, highlights & search recall |
+| [WeChat service account / WeCom assistant](https://clip2.md/mobile#mobile-guide) | Follow the service account, add the assistant using its welcome instructions, and forward links/shares |
 | [Open the mini program](https://clip2.md/mobile#miniapp-launch) | Launch inside WeChat or scan the code to manage tasks, your account and settings |
 | [User community](https://clip2.md/mobile#community) | Discussion and feedback; send clipping content to the assistant instead |
 
@@ -86,19 +112,19 @@ Clip2MD 云端：提取内容、生成智能笔记、管理任务
 
 If an image is unavailable or expires, use the [official WeChat guide](https://clip2.md/mobile). The mini-program link opens the official launch page, not a plugin binding code; GitHub does not need to execute WeChat scripts.
 
-### Key features
+### Key Features (Pure Cloud Sync)
 
 - **Cross-platform cloud sync**: Works on both desktop and mobile (`isDesktopOnly: false`). Bind each device via WeChat QR authorization or an API Key, and run manual, startup, or scheduled synchronization.
-- **Customizable templates & display order**: Customize destination folders, filenames, YAML frontmatter properties, and Markdown body templates with live preview; choose `AI note → Source` or `Source → AI note` order for full content; optionally move Douyin `#hashtags` from note titles into YAML `tags` while keeping `source_title`.
-- **Local image localization & sync filters**: Download task images into your vault with rewritten local relative links, and filter synced tasks per vault by starred state or included/excluded tags.
+- **Clean Markdown & AI note templates**: Customize destination folders, filenames, YAML frontmatter properties, and Markdown body templates with live preview; choose `AI note → Source` or `Source → AI note` order for full content; preserve hierarchical `/` tags, render accepted highlights via `{{highlights}}` and `{{source_content_highlighted}}`, and optionally move Douyin `#hashtags` from note titles into YAML `tags` while keeping `source_title`.
+- **Local image localization & per-vault filtering**: Download task images into your vault with rewritten local relative links, and filter synced tasks per vault by starred state or included/excluded hierarchical tag prefixes (pairing with cloud filter rules for two-layer filtering; excluded tasks stay in the cloud and never trigger auto-delete).
 - **Local edit protection**: Detects user edits on re-sync with side-by-side comparison, letting you keep local edits or back up the current file to `.clip2md-note-backups` before applying cloud updates.
 - **Creator subscription archives**: Organize subscribed creators into configurable folders, maintain creator indexes, comment supplements and daily reports, and protect user annotations outside managed regions.
 
-### Account, payment and quotas
+### Account, Payment and Quotas
 
 The plugin is free to install with no separate plugin fee. Cloud sync requires a Clip2MD account or valid API Key and an internet connection. Free accounts include daily quotas and content-type limits; paid entitlements (Lite / Plus / Pro plans or permanent credit packs) unlock higher quotas and media types, and creator subscriptions require active Pro plus permanent credits. See [plans and pricing](https://clip2.md/pricing) for current details.
 
-### Privacy, networking and file access
+### Privacy, Networking and File Access
 
 - **Transparent network usage**: The plugin communicates exclusively with official Clip2MD endpoints—`https://api.clip2md.cn/api/v1` for device QR/key binding, credential verification, fetching completed clipping tasks and creator subscriptions, sending sync completion acknowledgements, and submitting user-initiated feedback; and `https://media.clip2md.cn` (or `/api/v1/assets/`) to download task images when local image saving is enabled. Website links use `https://clip2.md` and public documentation assets use `https://static.clip2md.cn`.
 - **No client-side telemetry or advertisements**: The plugin includes zero client-side telemetry or advertisements—no background usage analytics, no automatic version or environment pings, no configuration tracking, and no third-party analytics or crash-reporting SDKs.
@@ -107,7 +133,7 @@ The plugin is free to install with no separate plugin fee. Cloud sync requires a
 - **Local-only redacted logs & user-initiated feedback**: Redacted diagnostic logs retain up to 7 days / 10 MiB locally and exclude credentials, private paths and note content; logs are never uploaded in the background. Only when you explicitly open Feedback and submit a ticket with the diagnostic attachment toggle enabled are the latest 72 hours of redacted logs and basic runtime environment attached (with full JSON preview before sending, an option to omit attachments, and standalone local export to `<configDir>/clip2md/reports/`). Files under the vault configuration directory may be copied by your vault-sync service.
 - See the [privacy policy](https://clip2.md/privacy) for server-side handling of account, task and feedback data. Never post API Keys or private content in issues, logs or screenshots.
 
-### Requirements and installation
+### Requirements and Installation
 
 Requires version **1.13.1 or later**.
 
@@ -118,7 +144,7 @@ Requires version **1.13.1 or later**.
 
 For manual installation, download `main.js`, `manifest.json` and `styles.css` from a single GitHub Release into `<configDir>/plugins/clipmd/` and enable the plugin.
 
-### Development, verification and support
+### Development, Verification and Support
 
 Use Node.js 24 (minimum 20.19) and run `npm ci && npm run verify` (typecheck, unit tests, ESLint, production build, market compliance verification and bundle startup smoke test). Build outputs are `main.js`, `manifest.json` and `styles.css`; never commit build artifacts, credentials or runtime data. Release tags must exactly match `manifest.json` version and attach all three installation files.
 
