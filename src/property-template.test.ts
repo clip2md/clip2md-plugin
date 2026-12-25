@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseDocument } from 'yaml';
-import { applySourceProperties, propertyBindings, readSourceProperties, renderLocalPropertyValues, sourcePropertyKeys, withSourceNotePropertyTemplate, withSourcePropertyTemplate } from './property-template';
+import { applySourceProperties, backfillEmptyNoteDate, propertyBindings, readSourceProperties, renderLocalPropertyValues, sourcePropertyKeys, withSourceNotePropertyTemplate, withSourcePropertyTemplate } from './property-template';
 import { preserveLocalTemplateValues } from './desktop-variables';
 import { mergeLocalProperties, projectLocalProperties } from './local-properties';
 import { NEW_DEFAULT_FRONTMATTER_TEMPLATE } from './settings';
@@ -119,5 +119,18 @@ describe('editable source property templates',()=>{
         );
         expect(merged.preserved).toEqual([]);
         expect(merged.next).toEqual({author:'原作者',assets:['a.jpg','b.mp4']});
+    });
+    it('backfills empty frontmatter date from local_source_date without overwriting existing or writing invalid dates (D7)',()=>{
+        const emptyDateNote='---\ntitle: "测试"\ndate: ""\n发布时间: "2026-12-25 10:30:00"\n---\n正文';
+        const filled=backfillEmptyNoteDate(emptyDateNote,'2026-12-25 10:30:00');
+        expect(props(filled).date).toBe('2026-12-25');
+        expect(filled.endsWith('\n正文')).toBe(true);
+
+        const existingDateNote='---\ntitle: "测试"\ndate: "2026-12-20"\n发布时间: "2026-12-25 10:30:00"\n---\n正文';
+        expect(backfillEmptyNoteDate(existingDateNote,'2026-12-25 10:30:00')).toBe(existingDateNote);
+
+        expect(backfillEmptyNoteDate(emptyDateNote,'0')).toBe(emptyDateNote);
+        expect(backfillEmptyNoteDate(emptyDateNote,'2026-02-30')).toBe(emptyDateNote);
+        expect(backfillEmptyNoteDate(emptyDateNote,'')).toBe(emptyDateNote);
     });
 });

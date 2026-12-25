@@ -84,6 +84,30 @@ export function applySourceProperties(content:string,template:string,incoming:Lo
     }
     return {content:withNamedLocalProperties(content,Object.fromEntries(fields),bindings.map(binding=>binding.key)),preserved:[...new Set(preserved)]};
 }
+function normalizeCalendarDate(value: unknown): string | null {
+    if (typeof value !== 'string') return null;
+    const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(value.trim());
+    if (!match) return null;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    if (year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (probe.getUTCFullYear() !== year || probe.getUTCMonth() + 1 !== month || probe.getUTCDate() !== day) return null;
+    return `${match[1]}-${match[2]}-${match[3]}`;
+}
+/** Fill an existing empty frontmatter `date` from `local_source_date` without overwriting non-empty values. */
+export function backfillEmptyNoteDate(content: string, sourceDate: unknown): string {
+    const normalized = normalizeCalendarDate(sourceDate);
+    if (!normalized) return content;
+    const match = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/.exec(content);
+    if (!match) return content;
+    const doc = parseDocument(match[2]);
+    if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow) return content;
+    if (!doc.has('date')) return content;
+    const current = readDocValue(doc, 'date');
+    if (!isEmptyPropertyValue(current)) return content;
+    doc.set('date', normalized);
+    return match[1] + doc.toString({ lineWidth: 0 }).trimEnd() + match[3] + content.slice(match[0].length);
+}
 /** Resolve local scalars structurally so strings, numbers and lists remain valid YAML. */
 export function renderLocalPropertyValues(template:string,values:Record<string,unknown>,render:(value:string)=>string):string {
     const bindings=propertyBindings(template);
