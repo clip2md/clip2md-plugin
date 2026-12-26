@@ -129,4 +129,46 @@ describe('bounded detailed diagnostics', () => {
     expect(entry.fields).not.toHaveProperty('message');
     logger.stop();
   });
+  it('retains sanitized transcription and image-summary diagnostic fields while dropping unsafe values', async () => {
+    const { logger, files } = fixture();
+    logger.log('local_dispatch.stopped', {
+      taskId: 64113,
+      stage: 'collect',
+      subStage: 'decode_verify',
+      detail: 'decode_truncated',
+      expectedDuration: 7.9,
+      decodedDuration: 4.5,
+      reportedDuration: 4.5,
+      mediaDuration: 10.912,
+      discovered: 8,
+      saved: 6,
+      failed: 1,
+      reused: 1,
+    });
+    logger.log('local_dispatch.stopped', {
+      taskId: 64114,
+      subStage: '/Users/private/secret.mp4',
+      detail: 'Bearer clip2md_secret_token',
+      expectedDuration: Number.NaN,
+      decodedDuration: Number.POSITIVE_INFINITY,
+    });
+    await logger.flush();
+    const entries = readLog(files.get(logger.path)!).entries;
+    expect(entries[0].fields).toEqual({
+      taskId: 64113,
+      stage: 'collect',
+      subStage: 'decode_verify',
+      detail: 'decode_truncated',
+      expectedDuration: 7.9,
+      decodedDuration: 4.5,
+      reportedDuration: 4.5,
+      mediaDuration: 10.912,
+      discovered: 8,
+      saved: 6,
+      failed: 1,
+      reused: 1,
+    });
+    expect(entries[1].fields).toEqual({ taskId: 64114 });
+    logger.stop();
+  });
 });

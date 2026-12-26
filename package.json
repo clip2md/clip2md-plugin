@@ -1,6 +1,6 @@
 {
   "name": "clipmd",
-  "version": "1.0.57",
+  "version": "1.0.58",
   "description": "一键剪藏微信公众号、小红书、抖音、B站、知乎、小宇宙播客与网页为纯净 Markdown 与 AI 笔记，自动同步图片本地化、高亮批注与博主订阅。Web clipper to sync WeChat, Xiaohongshu, Douyin, Bilibili, YouTube, podcasts & web pages as clean Markdown & AI notes.",
   "main": "main.js",
   "scripts": {
