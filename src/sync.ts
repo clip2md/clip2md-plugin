@@ -1010,6 +1010,28 @@ export class SyncService {
         return this.hasMappedTaskMarker(content, taskId);
     }
 
+    /**
+     * Pre-check whether local removal protection will ignore this task before
+     * triggering any side-effecting desktop template prefetch or network IO.
+     * The authoritative check inside writeTaskToVault() remains intact.
+     */
+    async shouldIgnoreBeforePrefetch(
+        vault: Vault,
+        task: Pick<SyncTask, 'id'>,
+    ): Promise<{ ignored: boolean; reason?: 'already_ignored' | 'missing_mapped_file' }> {
+        if (!this.settings.preventReimportAfterLocalRemoval) {
+            return { ignored: false };
+        }
+        if (this.ignoredTaskIds.has(task.id)) {
+            return { ignored: true, reason: 'already_ignored' };
+        }
+        const mappedPath = this.taskFileMap[task.id];
+        if (mappedPath && !(await this.verifyTaskFile(vault, task.id))) {
+            return { ignored: true, reason: 'missing_mapped_file' };
+        }
+        return { ignored: false };
+    }
+
     async findMissingMappedTaskIds(vault: Vault): Promise<number[]> {
         const missing: number[] = [];
         for (const key of Object.keys(this.taskFileMap)) {

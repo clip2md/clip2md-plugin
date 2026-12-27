@@ -2713,6 +2713,21 @@ export default class BijiSyncPlugin extends Plugin {
         state.statuses[task.id] = { status: "pending" };
       }
 
+      const preIgnore = await this.syncService.shouldIgnoreBeforePrefetch?.(this.app.vault, task);
+      if (preIgnore?.ignored) {
+        this.syncService.markIgnored?.(task.id);
+        await this.syncAckQueue?.remove(task.id);
+        await this.persistSyncState();
+        counters.ignored += 1;
+        this.logger?.log("sync.task_ignored", {
+          taskId: task.id,
+          reason: preIgnore.reason || "already_ignored",
+          prefetched: false,
+        });
+        this.updateSyncProgress(counters, "syncing");
+        continue;
+      }
+
       let result: SyncResult;
       try {
         this.syncWriteInProgress = true;
@@ -2837,6 +2852,11 @@ export default class BijiSyncPlugin extends Plugin {
         await this.syncAckQueue.remove(task.id);
         await this.persistSyncState();
         counters.ignored += 1;
+        this.logger?.log("sync.task_ignored", {
+          taskId: task.id,
+          reason: "ignored_during_write",
+          prefetched: Boolean(task.local_values),
+        });
         this.updateSyncProgress(counters, "syncing");
         continue;
       }

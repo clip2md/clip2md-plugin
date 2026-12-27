@@ -252,4 +252,41 @@ describe('receipt preflight against the actual Vault mapping', () => {
         expect(request).not.toHaveBeenCalled();
         expect(f.plugin.syncAckQueue.snapshot()).toEqual([]);
     });
+
+    it('pre-checks ignored and deleted mapped tasks before write and logs sync.task_ignored without prefetched side effects (P1-03 #27608/#27903)', async () => {
+        const f = fixture();
+        const loggerLog = vi.fn();
+        await f.plugin.setPreventReimportAfterLocalRemoval(true);
+        const ignoredAlready: SyncTask = { ...f.task, id: 27608, title: '已忽略旧任务' };
+        const deletedMapped: SyncTask = { ...f.task, id: 27903, title: '刚删除映射任务' };
+        const freshTask: SyncTask = { ...f.task, id: 67328, title: '正常新任务' };
+        f.plugin.syncService.loadTaskFileMap({
+            27608: 'Clippings/27608.md',
+            27903: 'Clippings/27903.md',
+        });
+        f.plugin.syncService.markIgnored(27608);
+        Object.assign(f.plugin, { logger: { log: loggerLog } });
+        const renderSpy = vi.spyOn(f.plugin.syncService, 'renderToVault');
+        f.setPage([ignoredAlready, deletedMapped, freshTask]);
+
+        const firstRun = await f.plugin.syncNow();
+        expect(firstRun).toMatchObject({ outcome: 'success', ignored: 2, succeeded: 1 });
+        // Ignored and deleted-mapped tasks short-circuit before renderToVault / desktop prefetch.
+        expect(renderSpy).toHaveBeenCalledTimes(1);
+        expect(renderSpy).toHaveBeenCalledWith(
+            f.vault,
+            expect.objectContaining({ id: 67328 }),
+            expect.any(String),
+            expect.any(String),
+        );
+        expect(f.plugin.syncService.getIgnoredTaskIds()).toEqual(expect.arrayContaining([27608, 27903]));
+        expect(loggerLog).toHaveBeenCalledWith('sync.task_ignored', expect.objectContaining({ taskId: 27608, prefetched: false }));
+        expect(loggerLog).toHaveBeenCalledWith('sync.task_ignored', expect.objectContaining({ taskId: 27903, prefetched: false }));
+
+        renderSpy.mockClear();
+        f.setPage([ignoredAlready, deletedMapped]);
+        const secondRun = await f.plugin.syncNow();
+        expect(secondRun).toMatchObject({ outcome: 'success', ignored: 2, succeeded: 0 });
+        expect(renderSpy).not.toHaveBeenCalled();
+    });
 });
