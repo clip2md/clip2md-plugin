@@ -1590,6 +1590,39 @@ export class SyncService {
         this.noteReplacement.delete(taskId);
     }
 
+    /**
+     * Advance the stored proof baseline after a plugin-owned write (such as
+     * async local_media/local_cover/local_gallery template writeback) ONLY when
+     * the note strictly matched the stored proof prior to the write. Any manual
+     * edit made before or after the plugin write remains fully protected.
+     */
+    async refreshNoteProofAfterPluginWrite(
+        taskId: number,
+        filepath: string,
+        beforeContent: string,
+        afterContent: string,
+        mode: 'single' | 'daily',
+    ): Promise<boolean> {
+        if (beforeContent === afterContent) return false;
+        if (!await this.matchesStoredProof(taskId, beforeContent, mode)) return false;
+        if (mode === 'daily') {
+            const block = savedTaskContent(afterContent, taskId);
+            if (!block) return false;
+            const nextHash = await sha256(block);
+            if (this.noteContentProofs[taskId]?.contentHash === nextHash && this.noteContentProofs[taskId]?.filepath === filepath) {
+                return false;
+            }
+            await this.recordDailyBlockProof(taskId, filepath, block);
+            return true;
+        }
+        const nextHash = await this.computeSingleNoteHash(afterContent);
+        if (this.noteContentProofs[taskId]?.contentHash === nextHash && this.noteContentProofs[taskId]?.filepath === filepath) {
+            return false;
+        }
+        await this.recordSingleNoteProof(taskId, filepath, afterContent);
+        return true;
+    }
+
     private async renderToVaultUnlocked(
         vault: Vault,
         task: SyncTask,
