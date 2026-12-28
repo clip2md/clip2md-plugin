@@ -984,6 +984,25 @@ export class SyncService {
         return this.taskFileMap;
     }
 
+    /** Update the recorded Vault path after moving a note, preserving proofs and deletion dedup state. */
+    updateTaskFilePath(taskId: number, newPath: string): boolean {
+        if (!Number.isSafeInteger(taskId) || taskId <= 0 || !newPath) return false;
+        let changed = false;
+        if (this.taskFileMap[taskId] !== newPath) {
+            this.taskFileMap[taskId] = newPath;
+            changed = true;
+        }
+        if (this.noteContentProofs[taskId] && this.noteContentProofs[taskId].filepath !== newPath) {
+            this.noteContentProofs[taskId] = { ...this.noteContentProofs[taskId], filepath: newPath };
+            changed = true;
+        }
+        if (this.legacyProofs[taskId] && this.legacyProofs[taskId].filepath !== newPath) {
+            this.legacyProofs[taskId] = { ...this.legacyProofs[taskId], filepath: newPath };
+            changed = true;
+        }
+        return changed;
+    }
+
     loadIgnoredTaskIds(ids: number[]) {
         this.ignoredTaskIds = new Set((ids || []).filter(id => Number.isSafeInteger(id) && id > 0));
         this.pendingTaskIds = this.pendingTaskIds.filter(id => !this.ignoredTaskIds.has(id));
@@ -1221,21 +1240,68 @@ export class SyncService {
         }
     }
 
+    /**
+     * Legacy compatibility for pre-1.0.62 notes whose stored proof was recorded
+     * before async local media slots were populated by Desktop Tools. Only empties
+     * managed local media/link slots whose non-empty lines strictly match
+     * plugin-rendered embeds/links — any user prose inside or outside rejects fallback.
+     */
+    private stripVerifiedManagedLocalMediaSlots(content: string, taskId: number): string | null {
+        const pattern = new RegExp(
+            `(<!-- clip2md-local-variable:v1:${taskId}:(local_media|local_cover|local_gallery|local_source_note|local_assets|local_transcript_link):\\d+ -->)([\\s\\S]*?)(<!-- /clip2md-local-variable:${taskId}:\\2:\\d+ -->)`,
+            'g',
+        );
+        const matches = [...content.matchAll(pattern)];
+        if (!matches.length) return null;
+        let hadNonEmptyManaged = false;
+        for (const match of matches) {
+            const slotName = match[2];
+            const inner = match[3] || '';
+            const lines = inner
+                .split(/\r?\n/)
+                .map(line => line.trim())
+                .filter(Boolean);
+            if (!lines.length) continue;
+            hadNonEmptyManaged = true;
+            const valid = lines.every(line => {
+                if (slotName === 'local_media') return /^!\[\[[^[\]\r\n]+\]\]$/.test(line);
+                if (slotName === 'local_cover' || slotName === 'local_gallery') {
+                    return /^!\[\]\(<\/[^<>\r\n]+>\)$/.test(line);
+                }
+                if (slotName === 'local_source_note') return /^\[\[[^[\]\r\n]+\]\]$/.test(line);
+                if (slotName === 'local_assets') return /^\[本地素材\]\(\/[^()\r\n]+\)$/.test(line);
+                if (slotName === 'local_transcript_link') return /^\[本地转写\]\(\/[^()\r\n]+\)$/.test(line);
+                return false;
+            });
+            if (!valid) return null;
+        }
+        if (!hadNonEmptyManaged) return null;
+        return content.replace(pattern, (_whole, start: string, _name: string, _inner: string, end: string) => `${start}${end}`);
+    }
+
     private async matchesStoredProof(taskId: number, currentContent: string, mode: 'single' | 'daily'): Promise<boolean> {
         const proofs = [this.noteContentProofs[taskId], this.legacyProofs[taskId]].filter(
             (proof): proof is NoteContentProof => Boolean(proof && typeof proof.contentHash === 'string' && proof.contentHash),
         );
         if (!proofs.length) return false;
-        if (mode === 'daily') {
-            const block = savedTaskContent(currentContent, taskId);
-            if (!block) return false;
-            const blockHash = await sha256(block);
-            return proofs.some(proof => proof.contentHash === blockHash);
+        const matchesContent = async (candidate: string): Promise<boolean> => {
+            if (mode === 'daily') {
+                const block = savedTaskContent(candidate, taskId);
+                if (!block) return false;
+                const blockHash = await sha256(block);
+                return proofs.some(proof => proof.contentHash === blockHash);
+            }
+            const projectedHash = await this.computeSingleNoteHash(candidate);
+            if (proofs.some(proof => proof.contentHash === projectedHash)) return true;
+            const rawHash = await sha256(candidate);
+            return proofs.some(proof => proof.contentHash === rawHash);
+        };
+        if (await matchesContent(currentContent)) return true;
+        const legacyBase = this.stripVerifiedManagedLocalMediaSlots(currentContent, taskId);
+        if (legacyBase && legacyBase !== currentContent) {
+            return await matchesContent(legacyBase);
         }
-        const projectedHash = await this.computeSingleNoteHash(currentContent);
-        if (proofs.some(proof => proof.contentHash === projectedHash)) return true;
-        const rawHash = await sha256(currentContent);
-        return proofs.some(proof => proof.contentHash === rawHash);
+        return false;
     }
 
     async computeCloudVersionKey(

@@ -3051,4 +3051,66 @@ describe('SyncService', () => {
         expect(requestUrlMock).toHaveBeenCalledTimes(1);
         expect(requestUrlMock.mock.calls[0][0].url).toContain('src-only.png');
     });
+
+    it('matches legacy pre-1.0.62 notes whose only change is plugin-rendered managed local_media slots while still protecting manual edits', async () => {
+        const vault = new FakeVault();
+        const template = '<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->\n\n{{content}}';
+        const service = new SyncService(makeSettings({
+            template,
+            syncContentMode: 'note',
+            imageMode: 'remote',
+        }));
+        const taskV1 = makeTask({
+            id: 62601,
+            note_content_version: 1,
+            note_markdown_content: '第一版云端智能笔记',
+        });
+        const first = await service.renderToVault(vault as never, taskV1, 'Clippings', template);
+        expect(first.skipped).toBe(false);
+        const notePath = first.filepath!;
+        const initialContent = String(vault.content(notePath));
+        expect(initialContent).toContain('<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->');
+
+        // Simulate legacy pre-1.0.62 desktop writeback that filled local_media without updating stored proof
+        const legacyWithMedia = initialContent.replace(
+            '<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->',
+            '<!-- clip2md-local-variable:v1:62601:local_media:0 -->\n\n![[Clippings/_local/62601/62601-video-abc123.mp4]]\n\n<!-- /clip2md-local-variable:62601:local_media:0 -->',
+        );
+        await vault.create(notePath, legacyWithMedia);
+
+        // Cloud v2 update must succeed cleanly AND preserve the local_media embed
+        const taskV2 = makeTask({
+            id: 62601,
+            note_content_version: 2,
+            note_markdown_content: '第二版云端智能笔记',
+        });
+        const second = await service.renderToVault(vault as never, taskV2, 'Clippings', template);
+        expect(second.skipped).toBe(false);
+        expect(second.localEditConflict).toBeUndefined();
+        const afterV2 = String(vault.content(notePath));
+        expect(afterV2).toContain('第二版云端智能笔记');
+        expect(afterV2).toContain('![[Clippings/_local/62601/62601-video-abc123.mp4]]');
+
+        // Safety gate 1: user prose added INSIDE managed media slot MUST be protected as a conflict
+        const userEditedInsideSlot = afterV2.replace(
+            '![[Clippings/_local/62601/62601-video-abc123.mp4]]',
+            '![[Clippings/_local/62601/62601-video-abc123.mp4]]\n我的手动观影笔记',
+        );
+        await vault.create(notePath, userEditedInsideSlot);
+        const taskV3 = makeTask({
+            id: 62601,
+            note_content_version: 3,
+            note_markdown_content: '第三版云端智能笔记',
+        });
+        const conflictInside = await service.renderToVault(vault as never, taskV3, 'Clippings', template);
+        expect(conflictInside.localEditConflict).toBe(true);
+        expect(String(vault.content(notePath))).toContain('我的手动观影笔记');
+
+        // Safety gate 2: user edit OUTSIDE managed slot MUST be protected as a conflict
+        const userEditedOutside = afterV2.replace('第二版云端智能笔记', '第二版云端智能笔记（人工批注）');
+        await vault.create(notePath, userEditedOutside);
+        const conflictOutside = await service.renderToVault(vault as never, taskV3, 'Clippings', template);
+        expect(conflictOutside.localEditConflict).toBe(true);
+        expect(String(vault.content(notePath))).toContain('人工批注');
+    });
 });
