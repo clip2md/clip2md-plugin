@@ -841,6 +841,7 @@ export class SyncService {
     authorizeSubscriptionReplacement(taskId: number, content: string) { this.subscriptionReplacement.set(taskId, content); }
 
     localEditConflict(taskId: number): LocalEditConflict | undefined { return this.localEditConflicts.get(taskId); }
+    pendingLocalEditConflictCount(): number { return this.localEditConflicts.size; }
     authorizeNoteReplacement(
         taskId: number,
         expectedBefore: string,

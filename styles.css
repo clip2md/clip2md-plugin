@@ -2475,3 +2475,223 @@ input.clip2md-flash {
 .clip2md-favorite-row > input { flex-shrink: 0; margin-top: 4px; }
 .clip2md-favorite-row > div { min-width: 0; overflow-wrap: anywhere; }
 .clip2md-favorite-row p { margin: 4px 0 0; }
+
+/* Local note conflict diff comparison modal */
+.clip2md-conflict-modal {
+    width: min(980px, 94vw);
+    max-width: 94vw;
+}
+
+.clip2md-conflict-summary {
+    margin: 8px 0 6px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    font-size: var(--font-ui-smaller, 12px);
+    font-weight: 600;
+    color: var(--text-normal);
+}
+
+.clip2md-conflict-close-hint {
+    margin: 0 0 10px;
+    padding: 6px 10px;
+    border-left: 3px solid var(--interactive-accent);
+    background: var(--background-primary-alt);
+    font-size: var(--font-ui-smaller, 12px);
+    color: var(--text-muted);
+}
+
+.clip2md-conflict-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 8px 0 10px;
+}
+
+.clip2md-conflict-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.clip2md-conflict-nav-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-smaller, 12px);
+    cursor: pointer;
+}
+
+.clip2md-conflict-nav-btn:hover:not(:disabled) {
+    background: var(--background-modifier-hover);
+}
+
+.clip2md-conflict-nav-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.clip2md-conflict-hunk-status {
+    font-size: var(--font-ui-smaller, 12px);
+    color: var(--text-muted);
+}
+
+.clip2md-conflict-sync-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--font-ui-smaller, 12px);
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.clip2md-conflict-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.clip2md-conflict-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.clip2md-conflict-pane-title {
+    margin: 0 0 6px;
+    font-size: var(--font-ui-small, 13px);
+    font-weight: 600;
+}
+
+.clip2md-conflict-pane {
+    height: 320px;
+    overflow: auto;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 6px;
+    background: var(--background-primary);
+    font-family: var(--font-monospace);
+    font-size: 12px;
+    line-height: 1.5;
+    user-select: text;
+}
+
+.clip2md-conflict-line {
+    display: flex;
+    align-items: flex-start;
+    min-height: 1.5em;
+    padding: 1px 8px 1px 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.clip2md-conflict-lineno {
+    flex: 0 0 40px;
+    padding: 0 6px;
+    text-align: right;
+    color: var(--text-faint);
+    user-select: none;
+}
+
+.clip2md-conflict-marker {
+    flex: 0 0 16px;
+    text-align: center;
+    font-weight: 700;
+    user-select: none;
+}
+
+.clip2md-conflict-code {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.clip2md-conflict-line.is-removed {
+    background: rgba(239, 68, 68, 0.14);
+}
+
+.clip2md-conflict-line.is-removed .clip2md-conflict-marker {
+    color: var(--text-error);
+}
+
+.clip2md-conflict-line.is-added {
+    background: rgba(16, 185, 129, 0.14);
+}
+
+.clip2md-conflict-line.is-added .clip2md-conflict-marker {
+    color: var(--text-success);
+}
+
+.clip2md-conflict-line.is-changed {
+    background: rgba(245, 158, 11, 0.15);
+}
+
+.clip2md-conflict-line.is-changed .clip2md-conflict-marker {
+    color: var(--text-warning);
+}
+
+.clip2md-conflict-line.is-placeholder {
+    background: var(--background-secondary);
+    opacity: 0.45;
+}
+
+.clip2md-conflict-line.is-active-hunk {
+    outline: 2px solid var(--interactive-accent);
+    outline-offset: -2px;
+}
+
+@media (max-width: 720px) {
+    .clip2md-conflict-grid {
+        grid-template-columns: 1fr;
+    }
+    .clip2md-conflict-pane {
+        height: 220px;
+    }
+}
+
+/* Auth modal multi-task waiting list */
+.clip2md-auth-waiting-box {
+    margin: 10px 0 12px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    font-size: var(--font-ui-smaller, 12px);
+}
+
+.clip2md-auth-waiting-header {
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+.clip2md-auth-waiting-list {
+    margin: 0;
+    padding-left: 18px;
+    max-height: 160px;
+    overflow-y: auto;
+}
+
+.clip2md-auth-waiting-list li {
+    margin: 2px 0;
+    line-height: 1.45;
+}
+
+.clip2md-auth-waiting-hint {
+    margin: 6px 0 0;
+    color: var(--text-muted);
+}
+
+.clip2md-auth-resume-banner {
+    margin: 6px 0 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border-left: 3px solid var(--interactive-accent);
+    background: var(--background-secondary);
+    font-size: var(--font-ui-smaller, 12px);
+    color: var(--text-normal);
+}

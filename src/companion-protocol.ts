@@ -23,6 +23,9 @@ export const LOCAL_PLATFORM_LABELS = {
 export const LOCAL_FIELDS = [
   "source_title",
   "author",
+  "account_name",
+  "original_author",
+  "reprint_source",
   "source_date",
   "duration_seconds",
   "views",
@@ -40,6 +43,9 @@ export type LocalProperties = Partial<Record<LocalField, string | number | strin
 export const LOCAL_PROPERTY_NAMES: Record<LocalField, string> = {
   source_title: "来源标题",
   author: "作者",
+  account_name: "公众号名称",
+  original_author: "作者署名",
+  reprint_source: "转载来源",
   source_date: "发布时间",
   duration_seconds: "时长（秒）",
   views: "播放或阅读数",

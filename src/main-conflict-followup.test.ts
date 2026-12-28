@@ -26,6 +26,12 @@ const hoisted = vi.hoisted(() => {
         createEl(_tag: string, _opts?: { text?: string }) {
             return new FakeElement(this.modal);
         }
+        createDiv(_opts?: { cls?: string; text?: string; attr?: Record<string, string> }) {
+            return new FakeElement(this.modal);
+        }
+        createSpan(_opts?: { cls?: string; text?: string; attr?: Record<string, string> }) {
+            return new FakeElement(this.modal);
+        }
     }
 
     class FakeModal {

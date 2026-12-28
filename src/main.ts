@@ -6,6 +6,7 @@ import { DiagnosticsUI } from "./diagnostics-ui";
 import { refreshCommentLinks } from "./comment-source";
 import { validateCustomTitle } from "./note-title";
 import { taskIdsInContent } from "./task-id";
+import { renderConflictDiffView } from "./conflict-diff";
 import {
   App,
   MarkdownView,
@@ -2768,20 +2769,19 @@ export default class BijiSyncPlugin extends Plugin {
         if (conflict) {
           const modalApiKey = this.settings.apiKey;
           const modal = new Modal(this.app);
+          const pendingConflictCount =
+            typeof this.syncService.pendingLocalEditConflictCount === "function"
+              ? this.syncService.pendingLocalEditConflictCount()
+              : 1;
           modal.titleEl.setText(`任务 #${task.id}：本地笔记冲突`);
           modal.contentEl.createEl("p", {
             text: "检测到你在 Obsidian 中编辑了该笔记。默认保留本地内容；如选择应用云端更新，会先备份当前文件到 .clip2md-note-backups 目录。",
           });
-          for (const [label, text] of [
-            ["本地当前内容", conflict.before],
-            ["云端待同步内容", conflict.proposed],
-          ]) {
-            modal.contentEl.createEl("h3", { text: label });
-            const area = modal.contentEl.createEl("textarea");
-            area.value = text;
-            area.readOnly = true;
-            area.rows = 7;
-          }
+          renderConflictDiffView(modal, {
+            before: conflict.before,
+            proposed: conflict.proposed,
+            pendingConflictCount,
+          });
           new Setting(modal.contentEl)
             .addButton((b) =>
               b.setButtonText("保留本地修改").onClick(() => {

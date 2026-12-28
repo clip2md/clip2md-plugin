@@ -42,6 +42,11 @@ export function readSourceProperties(content:string,template:string):LocalProper
     }
     return result;
 }
+const OPTIONAL_LOCAL_FIELDS = new Set<LocalField>([
+    'account_name',
+    'original_author',
+    'reprint_source',
+]);
 export function withSourcePropertyTemplate(template:string):string {
     if(!/^\uFEFF?---\r?\n[\s\S]*\r?\n---[ \t]*(?:\r?\n)?$/.test(template))throw new Error('笔记属性模板需使用完整 YAML 边界');
     const bindings=propertyBindings(template);
@@ -49,7 +54,7 @@ export function withSourcePropertyTemplate(template:string):string {
     const prepared=body(template).replace(token,'VALUE');
     const doc=parseDocument(prepared);
     if(doc.errors.length||!isMap(doc.contents)||doc.contents.flow)throw new Error('笔记属性模板需使用有效的分行 YAML');
-    const lines=LOCAL_FIELDS.filter(field=>!names.has(`local_${field}`)&&!doc.has(LOCAL_PROPERTY_NAMES[field]))
+    const lines=LOCAL_FIELDS.filter(field=>!OPTIONAL_LOCAL_FIELDS.has(field)&&!names.has(`local_${field}`)&&!doc.has(LOCAL_PROPERTY_NAMES[field]))
         .map(field=>`${JSON.stringify(LOCAL_PROPERTY_NAMES[field])}: {{local_${field}}}`);
     return lines.length?template.replace(/\r?\n---[ \t]*(\r?\n)?$/,(_whole,tail:string)=>`\n${lines.join('\n')}\n---${tail||''}`):template;
 }

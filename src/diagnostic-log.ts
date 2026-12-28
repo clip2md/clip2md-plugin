@@ -7,7 +7,7 @@ import { localTimers } from "./local-timers";
 
 export const LOG_LIMIT = 10 * 1024 * 1024;
 const BUFFER_LIMIT = 1024 * 1024;
-const FIELDS = new Set("status platform feature taskId count attempt durationMs httpStatus code source protocol available stage subStage detail reason outcome cancelReason resultCount resultType skipReason localArtifactCount resolution expectedDuration decodedDuration reportedDuration mediaDuration discovered saved failed reused authReason apiStatusCode captchaDetected subtitleVideoId subtitlePage subtitleCid subtitleTrackId subtitleLan subtitleIsAi subtitleEndpoint subtitleCueCount subtitleFirstFrom subtitleLastTo subtitleTrackStatus subtitleRejectReason".split(" "));
+const FIELDS = new Set("status platform feature taskId count attempt durationMs elapsedMs httpStatus code source protocol available stage subStage detail reason outcome cancelReason resultCount resultType skipReason localArtifactCount resolution expectedDuration decodedDuration reportedDuration mediaDuration discovered saved failed reused authReason apiStatusCode captchaDetected subtitleVideoId subtitlePage subtitleCid subtitleTrackId subtitleLan subtitleIsAi subtitleEndpoint subtitleCueCount subtitleFirstFrom subtitleLastTo subtitleTrackStatus subtitleRejectReason subtitleSource subtitleFallbackReason totalTaskIds directHitCount stalePathCount fallbackVaultScanTriggered fallbackVaultFilesTotal fallbackVaultFilesRead fallbackRecoveredCount resolvedCount taskCount resumedJobCount resumedTaskCount attentionJobsCount".split(" "));
 export type PluginId = "clipmd";
 export interface ErrorDetail { name: string; message: string; stack?: string; code?: string; cause?: ErrorDetail; }
 export interface LogEntry {

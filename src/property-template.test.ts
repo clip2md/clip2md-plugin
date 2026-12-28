@@ -133,4 +133,27 @@ describe('editable source property templates',()=>{
         expect(backfillEmptyNoteDate(emptyDateNote,'2026-02-30')).toBe(emptyDateNote);
         expect(backfillEmptyNoteDate(emptyDateNote,'')).toBe(emptyDateNote);
     });
+    it('keeps WeChat split fields opt-in in withSourcePropertyTemplate while supporting explicit template bindings (#5)',()=>{
+        const expanded=withSourcePropertyTemplate(NEW_DEFAULT_FRONTMATTER_TEMPLATE);
+        expect(expanded).toContain('{{local_author}}');
+        expect(expanded).not.toContain('{{local_account_name}}');
+        expect(expanded).not.toContain('{{local_original_author}}');
+        expect(expanded).not.toContain('{{local_reprint_source}}');
+
+        const wechatTemplate='---\ntitle: Cloud\n作者: {{local_author}}\n公众号名称: {{local_account_name}}\n作者署名: {{local_original_author}}\n转载来源: {{local_reprint_source}}\n---';
+        const rendered=renderLocalPropertyValues(wechatTemplate,{},v=>v)+'\n正文';
+        const applied=applySourceProperties(rendered,wechatTemplate,{
+            author:'张三',
+            account_name:'深度科技号',
+            original_author:'张三',
+            reprint_source:'原发科技大号',
+        },{});
+        expect(applied.preserved).toEqual([]);
+        expect(props(applied.content)).toMatchObject({
+            作者:'张三',
+            公众号名称:'深度科技号',
+            作者署名:'张三',
+            转载来源:'原发科技大号',
+        });
+    });
 });
