@@ -96,6 +96,12 @@ class FakeVault {
         return this.files.has(path) ? this.file(path) : null;
     }
 
+    getMarkdownFiles() {
+        return [...this.files.keys()]
+            .filter(path => !this.folders.has(path) && path.endsWith('.md'))
+            .map(path => this.file(path));
+    }
+
     async createFolder(path: string) {
         this.folders.add(path);
         this.files.set(path, '');
@@ -3052,7 +3058,7 @@ describe('SyncService', () => {
         expect(requestUrlMock.mock.calls[0][0].url).toContain('src-only.png');
     });
 
-    it('matches legacy pre-1.0.62 notes whose only change is plugin-rendered managed local_media slots while still protecting manual edits', async () => {
+    it('protects legacy empty-slot proofs and non-empty managed media slots against silent replacement or removal while honoring kept-local decisions', async () => {
         const vault = new FakeVault();
         const template = '<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->\n\n{{content}}';
         const service = new SyncService(makeSettings({
@@ -3069,48 +3075,136 @@ describe('SyncService', () => {
         expect(first.skipped).toBe(false);
         const notePath = first.filepath!;
         const initialContent = String(vault.content(notePath));
-        expect(initialContent).toContain('<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->');
+        const originalEmptyProof = service.getNoteContentProofs()[62601].contentHash;
 
-        // Simulate legacy pre-1.0.62 desktop writeback that filled local_media without updating stored proof
+        // 1) Legacy pre-1.0.62 note: stored proof is empty-slot hash while disk has local_media.
+        // Because empty-slot stripping cannot distinguish plugin write from manual video swap,
+        // cloud updates MUST NOT auto-bypass conflict protection or silently rewrite the proof.
         const legacyWithMedia = initialContent.replace(
             '<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->',
             '<!-- clip2md-local-variable:v1:62601:local_media:0 -->\n\n![[Clippings/_local/62601/62601-video-abc123.mp4]]\n\n<!-- /clip2md-local-variable:62601:local_media:0 -->',
         );
         await vault.create(notePath, legacyWithMedia);
 
-        // Cloud v2 update must succeed cleanly AND preserve the local_media embed
         const taskV2 = makeTask({
             id: 62601,
             note_content_version: 2,
             note_markdown_content: '第二版云端智能笔记',
         });
-        const second = await service.renderToVault(vault as never, taskV2, 'Clippings', template);
-        expect(second.skipped).toBe(false);
-        expect(second.localEditConflict).toBeUndefined();
+        const legacyConflict = await service.renderToVault(vault as never, taskV2, 'Clippings', template);
+        expect(legacyConflict.skipped).toBe(true);
+        expect(legacyConflict.localEditConflict).toBe(true);
+        expect(String(vault.content(notePath))).toBe(legacyWithMedia);
+        expect(service.getNoteContentProofs()[62601].contentHash).toBe(originalEmptyProof);
+
+        // 1b) If the user keeps local for V2 (e.g., #67328), subsequent V2 syncs honor kept-local
+        // without touching the note or clearing keptLocalConflictVersions.
+        const v2Conflict = service.localEditConflict(62601)!;
+        expect(service.keepLocalEditConflict(62601, v2Conflict.proposedHash)).toBe(true);
+        const keptRetry = await service.renderToVault(vault as never, taskV2, 'Clippings', template);
+        expect(keptRetry.keptLocalModification).toBe(true);
+        expect(String(vault.content(notePath))).toBe(legacyWithMedia);
+        expect(service.hasKeptLocalConflict(62601)).toBe(true);
+
+        // 2) Once the note has an EXACT verified proof including local_media:
+        service.clearKeptLocalConflict(62601);
+        const refreshed = await service.refreshNoteProofAfterPluginWrite(62601, notePath, initialContent, legacyWithMedia, 'single');
+        expect(refreshed).toBe(true);
+        // 2a) Cloud update keeping local_media unchanged succeeds cleanly and preserves the embed.
+        const cleanV2 = await service.renderToVault(vault as never, taskV2, 'Clippings', template);
+        expect(cleanV2.skipped).toBe(false);
+        expect(cleanV2.localEditConflict).toBeUndefined();
         const afterV2 = String(vault.content(notePath));
         expect(afterV2).toContain('第二版云端智能笔记');
         expect(afterV2).toContain('![[Clippings/_local/62601/62601-video-abc123.mp4]]');
 
-        // Safety gate 1: user prose added INSIDE managed media slot MUST be protected as a conflict
-        const userEditedInsideSlot = afterV2.replace(
-            '![[Clippings/_local/62601/62601-video-abc123.mp4]]',
-            '![[Clippings/_local/62601/62601-video-abc123.mp4]]\n我的手动观影笔记',
-        );
-        await vault.create(notePath, userEditedInsideSlot);
-        const taskV3 = makeTask({
+        // 2b) Even with exact proof match, cloud candidate REPLACING non-empty local_media MUST conflict.
+        const taskV3Replace = makeTask({
             id: 62601,
             note_content_version: 3,
             note_markdown_content: '第三版云端智能笔记',
+            local_values: { local_media: ['Clippings/_local/62601/different-video.mp4'] },
         });
-        const conflictInside = await service.renderToVault(vault as never, taskV3, 'Clippings', template);
-        expect(conflictInside.localEditConflict).toBe(true);
-        expect(String(vault.content(notePath))).toContain('我的手动观影笔记');
+        const replaceTemplate = '{{local_media}}\n\n{{content}}';
+        // Put the exact slot index 0 content from taskV2 and ensure exact proof matches
+        const conflictReplace = await service.renderToVault(vault as never, taskV3Replace, 'Clippings', template.replace(
+            '<!-- clip2md-local-variable:v1:62601:local_media:0 --><!-- /clip2md-local-variable:62601:local_media:0 -->',
+            '<!-- clip2md-local-variable:v1:62601:local_media:0 -->\n\n![[Clippings/_local/62601/different-video.mp4]]\n\n<!-- /clip2md-local-variable:62601:local_media:0 -->',
+        ));
+        expect(conflictReplace.skipped).toBe(true);
+        expect(conflictReplace.localEditConflict).toBe(true);
+        expect(String(vault.content(notePath))).toContain('![[Clippings/_local/62601/62601-video-abc123.mp4]]');
+        expect(String(vault.content(notePath))).not.toContain('different-video.mp4');
 
-        // Safety gate 2: user edit OUTSIDE managed slot MUST be protected as a conflict
-        const userEditedOutside = afterV2.replace('第二版云端智能笔记', '第二版云端智能笔记（人工批注）');
-        await vault.create(notePath, userEditedOutside);
-        const conflictOutside = await service.renderToVault(vault as never, taskV3, 'Clippings', template);
-        expect(conflictOutside.localEditConflict).toBe(true);
-        expect(String(vault.content(notePath))).toContain('人工批注');
+        // 2c) Even with exact proof match, cloud candidate REMOVING non-empty local_media slot MUST conflict.
+        const conflictRemove = await service.renderToVault(vault as never, makeTask({
+            id: 62601,
+            note_content_version: 4,
+            note_markdown_content: '第四版（模板移除媒体槽）',
+        }), 'Clippings', '{{content}}');
+        expect(conflictRemove.skipped).toBe(true);
+        expect(conflictRemove.localEditConflict).toBe(true);
+        expect(String(vault.content(notePath))).toContain('![[Clippings/_local/62601/62601-video-abc123.mp4]]');
+        void replaceTemplate;
+
+        // 2d) Manual edit inside or outside slot also conflicts cleanly.
+        const manualSwap = afterV2.replace(
+            '![[Clippings/_local/62601/62601-video-abc123.mp4]]',
+            '![[manual/user-picked.mp4]]',
+        );
+        await vault.create(notePath, manualSwap);
+        const conflictManual = await service.renderToVault(vault as never, makeTask({
+            id: 62601,
+            note_content_version: 5,
+            note_markdown_content: '第五版',
+        }), 'Clippings', template);
+        expect(conflictManual.skipped).toBe(true);
+        expect(conflictManual.localEditConflict).toBe(true);
+        expect(String(vault.content(notePath))).toContain('![[manual/user-picked.mp4]]');
+    });
+
+    it('rejects daily-merge cloud updates that replace or remove non-empty managed media slots and strips code-block task markers in mapped verification', async () => {
+        const vault = new FakeVault();
+        const template = '<!-- clip2md-local-variable:v1:62609:local_media:0 --><!-- /clip2md-local-variable:62609:local_media:0 -->\n\n{{content}}';
+        const service = new SyncService(makeSettings({
+            mergeMode: 'daily',
+            template,
+            syncContentMode: 'note',
+            imageMode: 'remote',
+        }));
+        const taskV1 = makeTask({
+            id: 62609,
+            content_source: 'wechat',
+            note_content_version: 1,
+            note_markdown_content: '按日第一版',
+        });
+        const first = await service.renderToVault(vault as never, taskV1, 'Clippings', template);
+        expect(first.skipped).toBe(false);
+        const dailyPath = first.filepath!;
+        const initial = String(vault.content(dailyPath));
+        const withMedia = initial.replace(
+            '<!-- clip2md-local-variable:v1:62609:local_media:0 --><!-- /clip2md-local-variable:62609:local_media:0 -->',
+            '<!-- clip2md-local-variable:v1:62609:local_media:0 -->\n\n![[_local/62609/orig.mp4]]\n\n<!-- /clip2md-local-variable:62609:local_media:0 -->',
+        );
+        await vault.create(dailyPath, withMedia);
+        expect(await service.refreshNoteProofAfterPluginWrite(62609, dailyPath, initial, withMedia, 'daily')).toBe(true);
+
+        // Removing the non-empty managed media slot in a daily cloud update MUST conflict
+        const removeResult = await service.renderToVault(vault as never, makeTask({
+            id: 62609,
+            content_source: 'wechat',
+            note_content_version: 2,
+            note_markdown_content: '按日第二版（无媒体槽）',
+        }), 'Clippings', '{{content}}');
+        expect(removeResult.skipped).toBe(true);
+        expect(removeResult.localEditConflict).toBe(true);
+        expect(String(vault.content(dailyPath))).toContain('![[_local/62609/orig.mp4]]');
+
+        // Fenced code block containing task markers MUST NOT pass verifyTaskFile
+        const svcCode = new SyncService(makeSettings({ preventReimportAfterLocalRemoval: true }));
+        const vaultCode = new FakeVault();
+        await vaultCode.create('Docs/example.md', '```markdown\n<!-- clip2md-task-start:777 -->\n<!-- clip2md-task-end:777 -->\n```');
+        svcCode.loadTaskFileMap({ 777: 'Docs/example.md' });
+        expect(await svcCode.verifyTaskFile(vaultCode as never, 777)).toBe(false);
     });
 });

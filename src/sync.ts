@@ -25,7 +25,8 @@ import {
     parseTagFilterPrefixes,
     tagMatchesPrefix,
 } from './local-sync-filter';
-import { hasTaskId } from './task-id';
+import { hasTaskId, stripCodeForTaskMarkers } from './task-id';
+import { checkManagedSlotPreservation } from './managed-local-slots';
 import type { LocalLogger } from './local-diagnostics';
 
 export {
@@ -885,6 +886,9 @@ export class SyncService {
     getKeptLocalConflictVersions(): Record<number, string> {
         return { ...this.keptLocalConflictVersions };
     }
+    hasKeptLocalConflict(taskId: number): boolean {
+        return Boolean(this.keptLocalConflictVersions[taskId]);
+    }
     setKeptLocalConflictVersions(versions: Record<number, string> | null | undefined) {
         const normalized: Record<number, string> = {};
         if (versions && typeof versions === 'object' && !Array.isArray(versions)) {
@@ -1241,67 +1245,25 @@ export class SyncService {
     }
 
     /**
-     * Legacy compatibility for pre-1.0.62 notes whose stored proof was recorded
-     * before async local media slots were populated by Desktop Tools. Only empties
-     * managed local media/link slots whose non-empty lines strictly match
-     * plugin-rendered embeds/links — any user prose inside or outside rejects fallback.
+     * Strict exact proof verification. Never heuristically strips managed media
+     * slots, because stripping cannot distinguish historical plugin writes from
+     * manual media swaps inside the slot.
      */
-    private stripVerifiedManagedLocalMediaSlots(content: string, taskId: number): string | null {
-        const pattern = new RegExp(
-            `(<!-- clip2md-local-variable:v1:${taskId}:(local_media|local_cover|local_gallery|local_source_note|local_assets|local_transcript_link):\\d+ -->)([\\s\\S]*?)(<!-- /clip2md-local-variable:${taskId}:\\2:\\d+ -->)`,
-            'g',
-        );
-        const matches = [...content.matchAll(pattern)];
-        if (!matches.length) return null;
-        let hadNonEmptyManaged = false;
-        for (const match of matches) {
-            const slotName = match[2];
-            const inner = match[3] || '';
-            const lines = inner
-                .split(/\r?\n/)
-                .map(line => line.trim())
-                .filter(Boolean);
-            if (!lines.length) continue;
-            hadNonEmptyManaged = true;
-            const valid = lines.every(line => {
-                if (slotName === 'local_media') return /^!\[\[[^[\]\r\n]+\]\]$/.test(line);
-                if (slotName === 'local_cover' || slotName === 'local_gallery') {
-                    return /^!\[\]\(<\/[^<>\r\n]+>\)$/.test(line);
-                }
-                if (slotName === 'local_source_note') return /^\[\[[^[\]\r\n]+\]\]$/.test(line);
-                if (slotName === 'local_assets') return /^\[本地素材\]\(\/[^()\r\n]+\)$/.test(line);
-                if (slotName === 'local_transcript_link') return /^\[本地转写\]\(\/[^()\r\n]+\)$/.test(line);
-                return false;
-            });
-            if (!valid) return null;
-        }
-        if (!hadNonEmptyManaged) return null;
-        return content.replace(pattern, (_whole, start: string, _name: string, _inner: string, end: string) => `${start}${end}`);
-    }
-
     private async matchesStoredProof(taskId: number, currentContent: string, mode: 'single' | 'daily'): Promise<boolean> {
         const proofs = [this.noteContentProofs[taskId], this.legacyProofs[taskId]].filter(
             (proof): proof is NoteContentProof => Boolean(proof && typeof proof.contentHash === 'string' && proof.contentHash),
         );
         if (!proofs.length) return false;
-        const matchesContent = async (candidate: string): Promise<boolean> => {
-            if (mode === 'daily') {
-                const block = savedTaskContent(candidate, taskId);
-                if (!block) return false;
-                const blockHash = await sha256(block);
-                return proofs.some(proof => proof.contentHash === blockHash);
-            }
-            const projectedHash = await this.computeSingleNoteHash(candidate);
-            if (proofs.some(proof => proof.contentHash === projectedHash)) return true;
-            const rawHash = await sha256(candidate);
-            return proofs.some(proof => proof.contentHash === rawHash);
-        };
-        if (await matchesContent(currentContent)) return true;
-        const legacyBase = this.stripVerifiedManagedLocalMediaSlots(currentContent, taskId);
-        if (legacyBase && legacyBase !== currentContent) {
-            return await matchesContent(legacyBase);
+        if (mode === 'daily') {
+            const block = savedTaskContent(currentContent, taskId);
+            if (!block) return false;
+            const blockHash = await sha256(block);
+            return proofs.some(proof => proof.contentHash === blockHash);
         }
-        return false;
+        const projectedHash = await this.computeSingleNoteHash(currentContent);
+        if (proofs.some(proof => proof.contentHash === projectedHash)) return true;
+        const rawHash = await sha256(currentContent);
+        return proofs.some(proof => proof.contentHash === rawHash);
     }
 
     async computeCloudVersionKey(
@@ -1396,12 +1358,9 @@ export class SyncService {
             if (mappedPath && mappedFile) {
                 const mappedContent = await vault.read(mappedFile);
                 if (this.hasMergeBlock(mappedContent, task.id)) {
-                    if (!await this.matchesStoredProof(task.id, mappedContent, 'daily')) {
-                        this.clearLocalEditConflict(task.id);
-                        this.removePending(task.id);
-                        return this.keptLocalModificationResult(mappedPath);
-                    }
-                    return null;
+                    this.clearLocalEditConflict(task.id);
+                    this.removePending(task.id);
+                    return this.keptLocalModificationResult(mappedPath);
                 }
             }
             const existing = vault.getFileByPath(targetPath);
@@ -1410,7 +1369,7 @@ export class SyncService {
             if (restoring && !this.isManagedDailyFile(existingContent)) {
                 return null;
             }
-            if (this.hasMergeBlock(existingContent, task.id) && !await this.matchesStoredProof(task.id, existingContent, 'daily')) {
+            if (this.hasMergeBlock(existingContent, task.id)) {
                 this.clearLocalEditConflict(task.id);
                 this.removePending(task.id);
                 return this.keptLocalModificationResult(targetPath);
@@ -1435,25 +1394,14 @@ export class SyncService {
                             if (!this.hasTaskMarker(targetContent, task.id)) {
                                 return null;
                             }
-                            if (fileContent !== targetContent) {
-                                this.clearLocalEditConflict(task.id);
-                                this.removePending(task.id);
-                                return this.keptLocalModificationResult(mappedPath);
-                            }
-                            if (!await this.matchesStoredProof(task.id, targetContent, 'single')) {
-                                this.clearLocalEditConflict(task.id);
-                                this.removePending(task.id);
-                                return this.keptLocalModificationResult(filepath);
-                            }
-                            return null;
+                            this.clearLocalEditConflict(task.id);
+                            this.removePending(task.id);
+                            return this.keptLocalModificationResult(fileContent !== targetContent ? mappedPath : filepath);
                         }
                     }
-                    if (!await this.matchesStoredProof(task.id, fileContent, 'single')) {
-                        this.clearLocalEditConflict(task.id);
-                        this.removePending(task.id);
-                        return this.keptLocalModificationResult(mappedPath);
-                    }
-                    return null;
+                    this.clearLocalEditConflict(task.id);
+                    this.removePending(task.id);
+                    return this.keptLocalModificationResult(mappedPath);
                 }
             }
         }
@@ -1462,18 +1410,15 @@ export class SyncService {
         if (existingFile) {
             const fileContent = await vault.read(existingFile);
             if (this.hasTaskMarker(fileContent, task.id)) {
-                if (!await this.matchesStoredProof(task.id, fileContent, 'single')) {
-                    this.clearLocalEditConflict(task.id);
-                    this.removePending(task.id);
-                    return this.keptLocalModificationResult(filepath);
-                }
-                return null;
+                this.clearLocalEditConflict(task.id);
+                this.removePending(task.id);
+                return this.keptLocalModificationResult(filepath);
             }
             const collisionPath = this.taskCollisionPath(filepath, task.id);
             const collisionTarget = vault.getAbstractFileByPath(collisionPath);
             if (!collisionTask && !(restoring && !collisionTarget) && collisionTarget instanceof TFile) {
                 const collisionContent = await vault.read(collisionTarget);
-                if (this.hasTaskMarker(collisionContent, task.id) && !await this.matchesStoredProof(task.id, collisionContent, 'single')) {
+                if (this.hasTaskMarker(collisionContent, task.id)) {
                     this.clearLocalEditConflict(task.id);
                     this.removePending(task.id);
                     return this.keptLocalModificationResult(collisionPath);
@@ -1592,16 +1537,34 @@ export class SyncService {
             }
             return { ok: true, next, force: true, unchanged: next === before };
         }
+        if (this.keptLocalConflictVersions[task.id] === proposedHash) {
+            this.clearLocalEditConflict(task.id);
+            this.removePending(task.id);
+            return { ok: false, keptLocal: true, reason: '已按用户选择保留当前本地修改' };
+        }
+        const slotCheck = checkManagedSlotPreservation(before, next, task.id);
+        if (!slotCheck.ok) {
+            delete this.keptLocalConflictVersions[task.id];
+            this.localEditConflicts.set(task.id, {
+                taskId: task.id,
+                filepath: file.path,
+                before,
+                proposed: next,
+                proposedHash,
+                mode: 'single',
+            });
+            return {
+                ok: false,
+                reason: slotCheck.reason === 'nonempty_slot_changed'
+                    ? '检测到已有本地媒体或托管内容将被替换或移除，已保留原文件；请确认备份后再应用云端更新'
+                    : '检测到本地托管区域标记异常或跨任务冲突，已保留原文件；请确认备份后再应用云端更新',
+            };
+        }
         if (next === before) {
             return { ok: true, next, force: false, unchanged: true };
         }
         if (await this.matchesStoredProof(task.id, before, 'single')) {
             return { ok: true, next, force: false, unchanged: false };
-        }
-        if (this.keptLocalConflictVersions[task.id] === proposedHash) {
-            this.clearLocalEditConflict(task.id);
-            this.removePending(task.id);
-            return { ok: false, keptLocal: true, reason: '已按用户选择保留当前本地修改' };
         }
         delete this.keptLocalConflictVersions[task.id];
         this.localEditConflicts.set(task.id, {
@@ -1657,11 +1620,26 @@ export class SyncService {
         this.noteReplacement.delete(taskId);
     }
 
+    private async recordSingleNoteProofAfterCheck(
+        taskId: number,
+        filepath: string,
+        beforeContent: string,
+        writtenContent: string,
+        check: { force: boolean; unchanged: boolean },
+    ): Promise<void> {
+        if (check.unchanged && !check.force) {
+            if (this.hasKeptLocalConflict(taskId)) return;
+            if (!await this.matchesStoredProof(taskId, beforeContent, 'single')) return;
+        }
+        await this.recordSingleNoteProof(taskId, filepath, writtenContent);
+    }
+
     /**
      * Advance the stored proof baseline after a plugin-owned write (such as
-     * async local_media/local_cover/local_gallery template writeback) ONLY when
-     * the note strictly matched the stored proof prior to the write. Any manual
-     * edit made before or after the plugin write remains fully protected.
+     * populating an empty local_media/local_cover/local_gallery slot) ONLY when
+     * the note strictly matched the exact stored proof prior to the write, has
+     * no active kept-local conflict decision, and preserves all existing
+     * non-empty managed slots. Never clears keptLocalConflictVersions.
      */
     async refreshNoteProofAfterPluginWrite(
         taskId: number,
@@ -1671,22 +1649,26 @@ export class SyncService {
         mode: 'single' | 'daily',
     ): Promise<boolean> {
         if (beforeContent === afterContent) return false;
+        if (this.hasKeptLocalConflict(taskId)) return false;
         if (!await this.matchesStoredProof(taskId, beforeContent, mode)) return false;
         if (mode === 'daily') {
+            const beforeBlock = savedTaskContent(beforeContent, taskId);
             const block = savedTaskContent(afterContent, taskId);
-            if (!block) return false;
+            if (!beforeBlock || !block) return false;
+            if (!checkManagedSlotPreservation(beforeBlock, block, taskId).ok) return false;
             const nextHash = await sha256(block);
             if (this.noteContentProofs[taskId]?.contentHash === nextHash && this.noteContentProofs[taskId]?.filepath === filepath) {
                 return false;
             }
-            await this.recordDailyBlockProof(taskId, filepath, block);
+            this.noteContentProofs[taskId] = { filepath, contentHash: nextHash };
             return true;
         }
+        if (!checkManagedSlotPreservation(beforeContent, afterContent, taskId).ok) return false;
         const nextHash = await this.computeSingleNoteHash(afterContent);
         if (this.noteContentProofs[taskId]?.contentHash === nextHash && this.noteContentProofs[taskId]?.filepath === filepath) {
             return false;
         }
-        await this.recordSingleNoteProof(taskId, filepath, afterContent);
+        this.noteContentProofs[taskId] = { filepath, contentHash: nextHash };
         return true;
     }
 
@@ -1918,7 +1900,7 @@ export class SyncService {
                                     next: check.next,
                                     backupBeforeWrite: check.force,
                                 });
-                            await this.recordSingleNoteProof(task.id, mappedPath, written);
+                            await this.recordSingleNoteProofAfterCheck(task.id, mappedPath, fileContent, written, check);
                             this.taskFileMap[task.id] = mappedPath;
                             this.collisionTaskIds.add(task.id);
                             return finalize(this.completedResult(task.id, mappedPath, assetResult));
@@ -2029,7 +2011,7 @@ export class SyncService {
                                         next: check.next,
                                         backupBeforeWrite: check.force,
                                     });
-                                await this.recordSingleNoteProof(task.id, filepath, written);
+                                await this.recordSingleNoteProofAfterCheck(task.id, filepath, targetContent, written, check);
                                 this.taskFileMap[task.id] = filepath;
                                 return finalize(this.completedResult(task.id, filepath, assetResult));
                             }
@@ -2104,7 +2086,7 @@ export class SyncService {
                                 throw error;
                             }
                         }
-                        await this.recordSingleNoteProof(task.id, filepath, written);
+                        await this.recordSingleNoteProofAfterCheck(task.id, filepath, fileContent, written, check);
                         this.taskFileMap[task.id] = filepath;
                         return finalize(this.completedResult(task.id, filepath, assetResult));
                     }
@@ -2119,7 +2101,7 @@ export class SyncService {
                             next: check.next,
                             backupBeforeWrite: check.force,
                         });
-                    await this.recordSingleNoteProof(task.id, filepath, written);
+                    await this.recordSingleNoteProofAfterCheck(task.id, filepath, fileContent, written, check);
                     this.taskFileMap[task.id] = filepath;
                     return finalize(this.completedResult(task.id, filepath, assetResult));
                 }
@@ -2142,7 +2124,7 @@ export class SyncService {
                         next: check.next,
                         backupBeforeWrite: check.force,
                     });
-                await this.recordSingleNoteProof(task.id, filepath, written);
+                await this.recordSingleNoteProofAfterCheck(task.id, filepath, fileContent, written, check);
                 this.taskFileMap[task.id] = filepath;
                 return finalize(this.completedResult(task.id, filepath, assetResult));
             }
@@ -2179,7 +2161,7 @@ export class SyncService {
                         next: check.next,
                         backupBeforeWrite: check.force,
                     });
-                await this.recordSingleNoteProof(task.id, collisionPath, written);
+                await this.recordSingleNoteProofAfterCheck(task.id, collisionPath, collisionContent, written, check);
                 this.taskFileMap[task.id] = collisionPath;
                 this.collisionTaskIds.add(task.id);
                 return finalize(this.completedResult(task.id, collisionPath, assetResult));
@@ -2507,13 +2489,34 @@ export class SyncService {
                     };
                 }
                 forceBackup = true;
-            } else if (nextBlock !== currentBlock) {
-                if (!await this.matchesStoredProof(task.id, existingContent, 'daily')) {
-                    if (this.keptLocalConflictVersions[task.id] === proposedHash) {
-                        this.clearLocalEditConflict(task.id);
-                        this.removePending(task.id);
-                        return this.keptLocalModificationResult(filepath);
-                    }
+            } else {
+                if (this.keptLocalConflictVersions[task.id] === proposedHash) {
+                    this.clearLocalEditConflict(task.id);
+                    this.removePending(task.id);
+                    return this.keptLocalModificationResult(filepath);
+                }
+                const slotCheck = checkManagedSlotPreservation(currentBlock, nextBlock, task.id);
+                if (!slotCheck.ok) {
+                    delete this.keptLocalConflictVersions[task.id];
+                    this.localEditConflicts.set(task.id, {
+                        taskId: task.id,
+                        filepath,
+                        before: currentBlock,
+                        proposed: nextBlock,
+                        proposedHash,
+                        mode: 'daily',
+                    });
+                    return {
+                        filepath,
+                        skipped: true,
+                        localEditConflict: true,
+                        reason: slotCheck.reason === 'nonempty_slot_changed'
+                            ? '检测到按日合并笔记中已有本地媒体或托管内容将被替换或移除，已保留原正文；请确认备份后再应用云端更新'
+                            : '检测到按日合并笔记中托管区域标记异常，已保留原正文；请确认备份后再应用云端更新',
+                        ...assetResult,
+                    };
+                }
+                if (nextBlock !== currentBlock && !await this.matchesStoredProof(task.id, existingContent, 'daily')) {
                     delete this.keptLocalConflictVersions[task.id];
                     this.localEditConflicts.set(task.id, {
                         taskId: task.id,
@@ -2543,7 +2546,13 @@ export class SyncService {
                 return next.content;
             });
         }
-        await this.recordDailyBlockProof(task.id, filepath, nextBlock);
+        const canRecordDailyProof = forceBackup
+            || !hasExistingBlock
+            || next.content !== existingContent
+            || (!this.hasKeptLocalConflict(task.id) && await this.matchesStoredProof(task.id, existingContent, 'daily'));
+        if (canRecordDailyProof) {
+            await this.recordDailyBlockProof(task.id, filepath, nextBlock);
+        }
         this.taskFileMap[task.id] = filepath;
         return { ...this.completedResult(task.id, filepath, assetResult), warning: this.dailyWarning(filepath, next.warning) };
     }
@@ -3343,8 +3352,9 @@ export class SyncService {
     private hasMappedTaskMarker(content: string, taskId: number): boolean {
         // A daily note contains markers for many tasks. Its own task block must
         // still be intact, even if another task's marker remains in the file.
-        if (/<!-- clip2md-task-(?:start|end):\d+ -->/.test(content)) {
-            return this.hasMergeBlock(content, taskId);
+        const searchable = stripCodeForTaskMarkers(content);
+        if (/<!-- clip2md-task-(?:start|end):\d+ -->/.test(searchable)) {
+            return this.hasMergeBlock(searchable, taskId);
         }
         return this.hasTaskMarker(content, taskId);
     }

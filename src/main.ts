@@ -12,6 +12,7 @@ import {
   MarkdownView,
   Notice,
   Plugin,
+  TFile,
   WorkspaceLeaf,
   addIcon,
   requestUrl,
@@ -616,7 +617,10 @@ export default class BijiSyncPlugin extends Plugin {
         },
       });
       this.registerEvent(
-        this.app.vault.on("rename", (file) => {
+        this.app.vault.on("rename", (file, oldPath) => {
+          if (typeof oldPath === "string" && file instanceof TFile && file.path.endsWith(".md")) {
+            void this.handleMappedFileRenamed(file, oldPath);
+          }
           void this.rebuildSubscriptions();
         }),
       );
@@ -667,6 +671,41 @@ export default class BijiSyncPlugin extends Plugin {
     this.syncNotice = null;
     this.viewActions.forEach(({ element }) => element.remove());
     this.viewActions.clear();
+  }
+
+  private async handleMappedFileRenamed(file: TFile, oldPath: string): Promise<void> {
+    if (
+      this.unloading ||
+      this.configurationCleared ||
+      this.settings.preventReimportAfterLocalRemoval ||
+      !oldPath ||
+      oldPath === file.path
+    )
+      return;
+    const map = this.syncService.getTaskFileMap();
+    const matchedIds = Object.entries(map)
+      .filter(([, path]) => path === oldPath)
+      .map(([rawId]) => Number(rawId))
+      .filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (!matchedIds.length) return;
+    const ignored = new Set(this.syncService.getIgnoredTaskIds());
+    let content: string;
+    try {
+      content = await this.app.vault.read(file);
+    } catch {
+      return;
+    }
+    const presentIds = new Set(taskIdsInContent(content));
+    let updated = false;
+    for (const id of matchedIds) {
+      if (ignored.has(id) || !presentIds.has(id)) continue;
+      if (this.syncService.updateTaskFilePath(id, file.path)) {
+        updated = true;
+      }
+    }
+    if (updated) {
+      await this.persistSyncState();
+    }
   }
 
   async loadSettings() {

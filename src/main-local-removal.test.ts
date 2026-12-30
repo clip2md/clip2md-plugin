@@ -289,4 +289,33 @@ describe('receipt preflight against the actual Vault mapping', () => {
         expect(secondRun).toMatchObject({ outcome: 'success', ignored: 2, succeeded: 0 });
         expect(renderSpy).not.toHaveBeenCalled();
     });
+
+    it('updates taskFileMap on live rename only when preventReimportAfterLocalRemoval is off, and keeps move-ignore consistent when enabled', async () => {
+        const f = fixture();
+        await f.plugin.syncNow();
+        const oldPath = f.plugin.syncService.getTaskFileMap()[42];
+        const noteText = f.files.get(oldPath)!;
+
+        // 1) When preventReimportAfterLocalRemoval is OFF, live rename updates taskFileMap cleanly
+        const movedFile = Object.assign(new TFile(), { path: 'Archive/renamed-42.md' });
+        f.files.delete(oldPath);
+        f.files.set('Archive/renamed-42.md', noteText);
+        await f.plugin['handleMappedFileRenamed'](movedFile, oldPath);
+        expect(f.plugin.syncService.getTaskFileMap()[42]).toBe('Archive/renamed-42.md');
+
+        // 2) When preventReimportAfterLocalRemoval is ON, live rename does NOT rewrite taskFileMap,
+        // so cloud sync consistently ignores the moved note without overwriting or re-importing it.
+        await f.plugin.setPreventReimportAfterLocalRemoval(true);
+        const movedAgain = Object.assign(new TFile(), { path: 'Personal/kept-42.md' });
+        f.files.delete('Archive/renamed-42.md');
+        f.files.set('Personal/kept-42.md', noteText);
+        await f.plugin['handleMappedFileRenamed'](movedAgain, 'Archive/renamed-42.md');
+        expect(f.plugin.syncService.getTaskFileMap()[42]).toBe('Archive/renamed-42.md');
+        f.setPage([f.task]);
+        const runIgnored = await f.plugin.syncNow();
+        expect(runIgnored).toMatchObject({ outcome: 'success', ignored: 1, succeeded: 0 });
+        expect(f.plugin.syncService.getIgnoredTaskIds()).toEqual([42]);
+        expect(f.files.has('Archive/renamed-42.md')).toBe(false);
+        expect(f.files.get('Personal/kept-42.md')).toBe(noteText);
+    });
 });
