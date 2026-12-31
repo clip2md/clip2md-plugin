@@ -4,6 +4,7 @@ const SHAREABLE_KEYS = [
     'localFilterOnlyStarred', 'localFilterIncludeTags', 'localFilterExcludeTags',
     'targetFolder', 'commentFolder', 'sourcePropertiesTemplateInitialized', 'sourceNotePropertyInitialized', 'filenameTemplate', 'filenameDateFormat', 'template', 'frontmatterTemplate',
     'dailyMergeFrontmatterTemplate', 'titleMode', 'customTitleTemplate', 'stripDouyinTitleHashtags',
+    'sanitizeObsidianTags', 'aiTagSyncMode', 'aiTagPrefix',
     'syncContentMode', 'syncContentOrder', 'imageMode', 'imageFolder', 'mergeMode',
 ];
 

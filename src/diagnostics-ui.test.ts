@@ -100,6 +100,10 @@ const { request, notices, modals, FakeModal, FakeSetting, FakeNotice } = vi.hois
       this.changeHandler = cb;
       return this;
     }
+    toggle(value: boolean) {
+      this.value = value;
+      this.changeHandler?.(value);
+    }
   }
 
   const hoistedModals: FakeModal[] = [];
@@ -330,6 +334,46 @@ describe("manual feedback diagnostics", () => {
       request.mock.calls.filter((c) => c[0].url.endsWith("/feedback")),
     ).toHaveLength(2);
   });
+  it("defaults diagnostic report attachment toggle to unchecked (opt-in) and only attaches when explicitly toggled on", async () => {
+    const f = fixture();
+    request.mockResolvedValueOnce({ status: 200, json: { id: 29 } });
+
+    f.ui.open();
+    const modal = modals[0];
+    expect(modal.toggles).toHaveLength(1);
+    expect(modal.toggles[0].value).toBe(false);
+
+    modal.textAreas[0].input("默认不附诊断报告的反馈测试");
+    const submitBtn = modal.buttons.find((b) => b.text === "提交反馈")!;
+    submitBtn.click();
+
+    await vi.waitFor(() => expect(modal.closed).toBe(true));
+    expect(f.ui.report).not.toHaveBeenCalled();
+    expect(request.mock.calls.map((c) => c[0].url)).toEqual([
+      "https://api.example/api/feedback",
+    ]);
+    expect(notices).toContain("反馈 #29 已提交，未附日志");
+
+    // Opting in via the toggle attaches the diagnostic report.
+    request
+      .mockResolvedValueOnce({ status: 200, json: { id: 30 } })
+      .mockResolvedValueOnce({ status: 200 });
+    f.ui.open();
+    const optInModal = modals[1];
+    expect(optInModal.toggles[0].value).toBe(false);
+    optInModal.toggles[0].toggle(true);
+    optInModal.textAreas[0].input("手动勾选附加诊断报告测试");
+    optInModal.buttons.find((b) => b.text === "提交反馈")!.click();
+
+    await vi.waitFor(() => expect(optInModal.closed).toBe(true));
+    expect(f.ui.report).toHaveBeenCalledOnce();
+    expect(request.mock.calls.map((c) => c[0].url)).toEqual([
+      "https://api.example/api/feedback",
+      "https://api.example/api/feedback",
+      "https://api.example/api/feedback/30/attachments",
+    ]);
+    expect(notices).toContain("反馈 #30 与诊断附件已提交");
+  });
   it("disables feedback buttons while submitting, prevents rapid double-clicks, and closes with a notice on success", async () => {
     const f = fixture();
     let resolveTicket!: (value: { status: number; json: { id: number } }) => void;
@@ -346,6 +390,8 @@ describe("manual feedback diagnostics", () => {
     f.ui.open();
     expect(modals).toHaveLength(1);
     const modal = modals[0];
+    expect(modal.toggles[0].value).toBe(false);
+    modal.toggles[0].toggle(true);
     modal.textAreas[0].input("连续点击测试问题描述");
     const submitBtn = modal.buttons.find((b) => b.text === "提交反馈")!;
     const retryBtn = modal.buttons.find((b) => b.text === "仅重试附件")!;
@@ -386,6 +432,8 @@ describe("manual feedback diagnostics", () => {
 
     f.ui.open();
     const modal = modals[0];
+    expect(modal.toggles[0].value).toBe(false);
+    modal.toggles[0].toggle(true);
     modal.textAreas[0].input("附件上传失败场景测试");
     const submitBtn = modal.buttons.find((b) => b.text === "提交反馈")!;
     const retryBtn = modal.buttons.find((b) => b.text === "仅重试附件")!;

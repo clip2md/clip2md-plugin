@@ -17,12 +17,16 @@ import { CLIP2MD_API_BASE_URL, CLIP2MD_MEDIA_CDN_BASE_URL } from './config';
 import { resolveImagePath, projectProofContent, savedTaskContent, sha256, type SavedSyncProof } from './saved-sync-proof';
 import { formatBeijingDateTime } from './date-format';
 import {
+    formatObsidianTagName,
     getLocalSyncFilterSkipReason,
     localFilterSignature,
     matchesLocalSyncFilters,
     normalizeTagName,
     normalizeTaskTagNames,
     parseTagFilterPrefixes,
+    resolveAiTagPrefix,
+    resolveTaskTagNames,
+    sanitizeObsidianTagName,
     tagMatchesPrefix,
 } from './local-sync-filter';
 import { hasTaskId, stripCodeForTaskMarkers } from './task-id';
@@ -30,11 +34,15 @@ import { checkManagedSlotPreservation } from './managed-local-slots';
 import type { LocalLogger } from './local-diagnostics';
 
 export {
+    formatObsidianTagName,
     getLocalSyncFilterSkipReason,
     matchesLocalSyncFilters,
     normalizeTagName,
     normalizeTaskTagNames,
     parseTagFilterPrefixes,
+    resolveAiTagPrefix,
+    resolveTaskTagNames,
+    sanitizeObsidianTagName,
     tagMatchesPrefix,
 };
 
@@ -260,6 +268,9 @@ export function validateFrontmatterTemplate(
         titleMode: settingsOverride.titleMode || 'website',
         customTitleTemplate: settingsOverride.customTitleTemplate || '',
         stripDouyinTitleHashtags: settingsOverride.stripDouyinTitleHashtags === true,
+        sanitizeObsidianTags: settingsOverride.sanitizeObsidianTags === true,
+        aiTagSyncMode: settingsOverride.aiTagSyncMode || 'all',
+        aiTagPrefix: settingsOverride.aiTagPrefix || '',
         template: '{{content}}',
         frontmatterTemplate: kind === 'single' ? template : '',
         dailyMergeFrontmatterTemplate: kind === 'daily' ? template : DEFAULT_DAILY_MERGE_FRONTMATTER_TEMPLATE,
@@ -1299,6 +1310,15 @@ export class SyncService {
                 titleMode: this.settings.titleMode,
                 customTitleTemplate: this.settings.customTitleTemplate || '',
                 ...(this.settings.stripDouyinTitleHashtags ? { stripDouyinTitleHashtags: true } : {}),
+                ...(this.settings.sanitizeObsidianTags ? { sanitizeObsidianTags: true } : {}),
+                ...(this.settings.aiTagSyncMode && this.settings.aiTagSyncMode !== 'all'
+                    ? {
+                        aiTagSyncMode: this.settings.aiTagSyncMode,
+                        ...(this.settings.aiTagSyncMode === 'prefix'
+                            ? { aiTagPrefix: resolveAiTagPrefix(this.settings.aiTagPrefix, this.settings.sanitizeObsidianTags === true) }
+                            : {}),
+                    }
+                    : {}),
                 filenameDateFormat: this.settings.filenameDateFormat || 'yyyy-MM-dd',
                 template,
                 frontmatterTemplate: mode === 'single' ? (this.settings.frontmatterTemplate || '') : '',
@@ -1324,7 +1344,7 @@ export class SyncService {
                 ai_folder: task.ai_folder ?? null,
                 ai_entities: this.getCleanAiEntities(task),
                 ai_one_liner: task.ai_one_liner ?? null,
-                tags: normalizeTaskTagNames(task.tags),
+                tags: resolveTaskTagNames(task.tags, this.settings),
                 highlights: canonicalHighlights,
                 local_values: canonicalizeRecord(task.local_values),
                 comment_source: canonicalizeRecord(task.comment_source as unknown as Record<string, unknown> | null | undefined),
@@ -2630,7 +2650,8 @@ export class SyncService {
 
     private renderDailyFrontmatter(content: string, task: SyncTask): string {
         const tasks = this.collectDailyTasks(content);
-        const tags = [...new Set(tasks.flatMap(item => (item.tags || []).map(normalizeTagName).filter(Boolean)))];
+        const sanitize = this.settings.sanitizeObsidianTags === true;
+        const tags = [...new Set(tasks.flatMap(item => (item.tags || []).map(tag => formatObsidianTagName(tag, sanitize)).filter(Boolean)))];
         const fileHeading = content.match(/^# (.+) · (\d{4}-\d{2}-\d{2})$/m);
         const date = fileHeading?.[2] || this.formatDateForFilename(task.created_at);
         const source = fileHeading?.[1] || this.getSourceLabel(task);
@@ -3117,7 +3138,7 @@ export class SyncService {
     }
 
     private getTaskTags(task: SyncTask): string[] {
-        const base = normalizeTaskTagNames(task.tags);
+        const base = resolveTaskTagNames(task.tags, this.settings);
         if (!this.settings.stripDouyinTitleHashtags || !isDouyinTask(task)) {
             return base;
         }

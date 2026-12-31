@@ -418,6 +418,7 @@ export default class BijiSyncPlugin extends Plugin {
     if (freshInstall) {
       this.settings.filenameTemplate = NEW_DEFAULT_FILENAME_TEMPLATE;
       this.settings.frontmatterTemplate = NEW_DEFAULT_FRONTMATTER_TEMPLATE;
+      this.settings.sanitizeObsidianTags = true;
     }
     for (const key of [
       "apiKey",
@@ -2560,12 +2561,26 @@ export default class BijiSyncPlugin extends Plugin {
       "customTitleTemplate",
       "localFilterIncludeTags",
       "localFilterExcludeTags",
+      "aiTagPrefix",
     ]) {
       if (data[key] !== undefined && typeof data[key] !== "string") return true;
     }
-    for (const key of ["syncOnStart", "preventReimportAfterLocalRemoval", "localFilterOnlyStarred", "stripDouyinTitleHashtags"]) {
+    for (const key of [
+      "syncOnStart",
+      "preventReimportAfterLocalRemoval",
+      "localFilterOnlyStarred",
+      "stripDouyinTitleHashtags",
+      "sanitizeObsidianTags",
+    ]) {
       if (data[key] !== undefined && typeof data[key] !== "boolean")
         return true;
+    }
+    if (
+      data.aiTagSyncMode !== undefined &&
+      (typeof data.aiTagSyncMode !== "string" ||
+        !["all", "user-only", "prefix"].includes(data.aiTagSyncMode))
+    ) {
+      return true;
     }
     if (
       data.subscriptionAccounts !== undefined &&
@@ -3345,6 +3360,16 @@ export default class BijiSyncPlugin extends Plugin {
           ? settings.customTitleTemplate
           : "",
       stripDouyinTitleHashtags: settings.stripDouyinTitleHashtags === true,
+      sanitizeObsidianTags: settings.sanitizeObsidianTags === true,
+      aiTagSyncMode:
+        typeof settings.aiTagSyncMode === "string" &&
+        ["all", "user-only", "prefix"].includes(settings.aiTagSyncMode)
+          ? (settings.aiTagSyncMode as BijiSyncSettings["aiTagSyncMode"])
+          : "all",
+      aiTagPrefix:
+        typeof settings.aiTagPrefix === "string"
+          ? settings.aiTagPrefix.trim()
+          : "",
       apiKey: typeof settings.apiKey === "string" ? settings.apiKey : "",
       credentialId:
         typeof settings.credentialId === "number"

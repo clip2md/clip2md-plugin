@@ -11,6 +11,7 @@ import { CLIP2MD_USAGE_DOC_URL } from './config';
 
 export type SyncContentMode = 'full' | 'note' | 'source';
 export type SyncContentOrder = 'note-first' | 'source-first';
+export type AiTagSyncMode = 'all' | 'user-only' | 'prefix';
 export type SyncTrigger = 'manual' | 'scheduled' | 'startup' | 'onboarding';
 export type SyncRuntimeState = 'idle' | 'syncing' | 'success' | 'partial' | 'error';
 export type ImageMode = 'local' | 'disabled';
@@ -55,6 +56,9 @@ export interface BijiSyncSettings {
     titleMode?: TitleMode;
     customTitleTemplate?: string;
     stripDouyinTitleHashtags?: boolean;
+    sanitizeObsidianTags?: boolean;
+    aiTagSyncMode?: AiTagSyncMode;
+    aiTagPrefix?: string;
     template: string;
     frontmatterTemplate: string;
     dailyMergeFrontmatterTemplate: string;
@@ -983,6 +987,57 @@ export class BijiSyncSettingTab extends PluginSettingTab {
                         this.noteContent?.refreshPreview();
                     });
                 }));
+
+        new Setting(organization)
+            .setName('标签格式自动兼容 Obsidian 标签树')
+            .setDesc('开启后写入 tags 时自动剥离前导 #、将标签内空格转为下划线 _、合并多余斜杠 / 并跳过纯数字标签，保留多级标签层级与 C#、C++ 等名称。')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.sanitizeObsidianTags === true)
+                .onChange(value => {
+                    this.runAsync(async () => {
+                        this.plugin.settings.sanitizeObsidianTags = value;
+                        await this.plugin.saveSettings();
+                        this.updatePreview(containerEl);
+                        this.noteContent?.refreshPreview();
+                    });
+                }));
+
+        const aiTagModeSetting = new Setting(organization)
+            .setName('AI 智能标签同步方式')
+            .setDesc('控制云端自动生成的智能标签如何写入笔记属性 tags，避免扁平智能标签打乱手工维护的多级标签树。');
+        const aiTagPrefixSetting = new Setting(organization)
+            .setName('AI 智能标签父级前缀')
+            .setDesc('将自动生成的标签归入该父标签子树（例如填 AI推荐 会写入 AI推荐/知识管理）；手动添加的标签保持原样。');
+        aiTagPrefixSetting.addText(text => {
+            text.setPlaceholder('默认：AI（例如：AI推荐）')
+                .setValue(this.plugin.settings.aiTagPrefix || '')
+                .onChange(value => this.runAsync(async () => {
+                    this.plugin.settings.aiTagPrefix = value.trim();
+                    await this.plugin.saveSettings();
+                    this.updatePreview(containerEl);
+                    this.noteContent?.refreshPreview();
+                }));
+            text.inputEl.dataset.control = 'ai-tag-prefix';
+        });
+        aiTagPrefixSetting.settingEl.hidden = this.plugin.settings.aiTagSyncMode !== 'prefix';
+        aiTagModeSetting.addDropdown(dropdown => {
+            dropdown.selectEl.dataset.control = 'ai-tag-sync-mode';
+            dropdown
+                .addOption('all', '同步全部标签（手动 + AI）')
+                .addOption('user-only', '仅同步手动标签（忽略 AI 标签）')
+                .addOption('prefix', '将 AI 标签归入指定父标签下')
+                .setValue(this.plugin.settings.aiTagSyncMode || 'all')
+                .onChange(value => {
+                    const nextMode: AiTagSyncMode = value === 'user-only' || value === 'prefix' ? value : 'all';
+                    this.plugin.settings.aiTagSyncMode = nextMode;
+                    aiTagPrefixSetting.settingEl.hidden = nextMode !== 'prefix';
+                    this.runAsync(async () => {
+                        await this.plugin.saveSettings();
+                        this.updatePreview(containerEl);
+                        this.noteContent?.refreshPreview();
+                    });
+                });
+        });
 
         new Setting(organization)
             .setName('文件夹/文件名预设')

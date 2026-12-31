@@ -160,7 +160,7 @@ export class DiagnosticsUI {
     this.activeModal = modal;
     modal.titleEl.setText("反馈问题");
     let content = "",
-      attach = true,
+      attach = false,
       busy: "idle" | "preview" | "submit" | "retry" = "idle",
       submitted = false,
       pendingAttachment = false,
@@ -172,7 +172,7 @@ export class DiagnosticsUI {
     let retryBtn: ButtonComponent | null = null;
 
     modal.contentEl.createEl("p", {
-      text: "主动提交时可附上最近 72 小时可用脱敏日志及环境信息（可先预览或关闭附件）。插件无任何后台客户端遥测或日志自动上传。",
+      text: "主动提交时可按需开启「附上诊断报告」（默认关闭）以附上最近 72 小时可用脱敏日志及环境信息，提交前可先预览。插件无任何后台客户端遥测或日志自动上传。",
     });
     new Setting(modal.contentEl).setName("问题描述").addTextArea((t) => {
       textArea = t;
@@ -184,7 +184,7 @@ export class DiagnosticsUI {
     });
     new Setting(modal.contentEl).setName("附上诊断报告").addToggle((t) => {
       attachToggle = t;
-      t.setValue(true).onChange((v) => {
+      t.setValue(false).onChange((v) => {
         attach = v;
       });
     });
